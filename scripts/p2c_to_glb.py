@@ -664,6 +664,30 @@ def _resample_cols(cols, n):
     return out
 
 
+def _trim_polyline(pts, cols, max_len):
+    """Cut a guide polyline (and its colours) to at most max_len metres."""
+    if max_len is None or max_len <= 0 or len(pts) < 2:
+        return pts, cols
+    acc = 0.0
+    out_p = [pts[0]]
+    out_c = [cols[0]]
+    for i in range(1, len(pts)):
+        a = pts[i - 1]
+        b = pts[i]
+        seg = math.dist(a, b)
+        if acc + seg >= max_len:
+            t = (max_len - acc) / seg if seg > 1e-9 else 0.0
+            out_p.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t))
+            ca = cols[i - 1]
+            cb = cols[i]
+            out_c.append((ca[0] + (cb[0] - ca[0]) * t, ca[1] + (cb[1] - ca[1]) * t, ca[2] + (cb[2] - ca[2]) * t))
+            return out_p, out_c
+        out_p.append(b)
+        out_c.append(cols[i])
+        acc += seg
+    return out_p, out_c
+
+
 # Sub-strands start spread over a small patch around the guide root instead of
 # all converging on the exact guide point (which reads as one clumped hook at
 # the scalp). The root radius follows the local guide spacing; going past half
@@ -742,6 +766,14 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     if not math.isfinite(spread_raw) or spread_raw < 0.0:
         spread_raw = 0.012
     spread = min(spread_raw, HAIR_SPREAD_MAX)
+    # VaM's HairOpt uses _Length (Length1/2/3, metres) to cap rendered strand
+    # length; without it long curly guides show their full, often tangled length.
+    lens_vec = mt['vectors'].get('_Length')
+    length_choices = []
+    if lens_vec:
+        for c in lens_vec[:3]:
+            if isinstance(c, (int, float)) and math.isfinite(c) and c > 0:
+                length_choices.append(float(c))
     light = h['lightCenter']
     sx = -1.0 if mirror else 1.0
     rng = random.Random(7919 + hi * 131)
@@ -751,6 +783,70 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
         p = parts[s * P]
         ok = math.isfinite(p[0]) and math.isfinite(p[1]) and math.isfinite(p[2])
         roots.append((p[0], p[1], p[2]) if ok else None)
+    # Some exports keep one half of a symmetric hair part in the un-curled
+    # rest pose (long straight guides) while the mirrored half is curled. When
+    # both halves share paired roots, rebuild the straight side from the
+    # mirrored curled guides so the hairstyle stays symmetric.
+    def _repair_uncurled_guides(parts, S, P):
+        if S < 4:
+            return
+        plist = []
+        clist = []
+        rlist = []
+        for s in range(S):
+            pts_s = []
+            cols_s = []
+            for j in range(P):
+                q = parts[s * P + j]
+                if not (math.isfinite(q[0]) and math.isfinite(q[1]) and math.isfinite(q[2])):
+                    break
+                pts_s.append((q[0], q[1], q[2]))
+                cols_s.append((q[3], q[4], q[5]))
+            plist.append(pts_s)
+            clist.append(cols_s)
+            rlist.append(pts_s[0] if pts_s else None)
+        valid = [i for i in range(S) if len(plist[i]) >= 2]
+        if len(valid) < 4:
+            return
+        cx = sum(rlist[i][0] for i in valid) / len(valid)
+        stats = {}
+        for i in valid:
+            pts_i = plist[i]
+            path = sum(math.dist(pts_i[k], pts_i[k + 1]) for k in range(len(pts_i) - 1))
+            chord = math.dist(pts_i[0], pts_i[-1])
+            stats[i] = (path, chord, path / chord if chord > 1e-6 else 99.0)
+        repl = {}
+        for i in valid:
+            path_i, chord_i, ratio_i = stats[i]
+            if chord_i < 0.1 or ratio_i > 1.5:
+                continue
+            rr = rlist[i]
+            mx = 2.0 * cx - rr[0]
+            best = None
+            for j in valid:
+                if j == i:
+                    continue
+                rj = rlist[j]
+                d = math.sqrt((mx - rj[0]) ** 2 + (rr[1] - rj[1]) ** 2 + (rr[2] - rj[2]) ** 2)
+                if best is None or d < best[0]:
+                    best = (d, j)
+            if best is None or best[0] > 0.03:
+                continue
+            j = best[1]
+            _, _, ratio_j = stats[j]
+            if ratio_j > ratio_i * 1.8 and stats[j][0] > 0.12:
+                repl[i] = j
+        for i, j in repl.items():
+            plist[i] = [(2.0 * cx - q[0], q[1], q[2]) for q in plist[j]]
+            clist[i] = list(clist[j])
+        # write repaired strands back into parts for the main loop
+        for i in repl:
+            pts_i = plist[i]
+            cols_i = clist[i]
+            for k in range(min(P, len(pts_i))):
+                parts[i * P + k] = (pts_i[k][0], pts_i[k][1], pts_i[k][2],
+                                    cols_i[k][0], cols_i[k][1], cols_i[k][2])
+    _repair_uncurled_guides(parts, S, P)
     root_radii = _guide_root_radii(roots, spread)
     # Smooth curve: oversample the guide polyline with Catmull-Rom; never
     # clamp to the guide point count (that only produced the raw polyline).
@@ -778,6 +874,11 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
             cols.append((p[3], p[4], p[5]))
         if len(pts) < 2:
             continue
+        if length_choices:
+            max_len = length_choices[(s + hi) % len(length_choices)]
+            pts, cols = _trim_polyline(pts, cols, max_len)
+            if len(pts) < 2:
+                continue
         rp = _resample(pts, N)
         rc = _resample_cols(cols, N)
         # frames per sample: tangent t, cross-section axes s1, s2
