@@ -1252,6 +1252,100 @@
       persistHidden();
       renderStateBar();
     }
+    // Saved state chips: click an active state again to rename it inline; press
+    // and drag a chip to reorder states (全部 always stays first).
+    var sbDrag = null;
+    var sbSuppressClick = false;
+    var sbSuppressTimer = 0;
+    function beginStateRename(item, btn, st) {
+      if (item.querySelector('input.sb-rename')) return;
+      var input = document.createElement('input');
+      input.type = 'text';
+      input.maxLength = 24;
+      input.className = 'sb-rename';
+      input.value = st.name || '';
+      item.classList.add('editing');
+      btn.hidden = true;
+      item.insertBefore(input, btn);
+      input.focus();
+      input.select();
+      var done = false;
+      function finish(save) {
+        if (done) return;
+        done = true;
+        var v = input.value.trim();
+        if (save && v && v !== st.name) {
+          var arr = matStates();
+          var dup = false;
+          for (var i = 0; i < arr.length; i++) {
+            if (arr[i] !== st && arr[i].name === v) { dup = true; break; }
+          }
+          if (dup) {
+            showToast('已有同名状态：' + v);
+          } else {
+            st.name = v;
+            scheduleSave();
+            showToast('已重命名为「' + v + '」');
+          }
+        }
+        renderStateBar();
+      }
+      input.addEventListener('click', function (ev) { ev.stopPropagation(); });
+      input.addEventListener('pointerdown', function (ev) { ev.stopPropagation(); });
+      input.addEventListener('keydown', function (ev) {
+        ev.stopPropagation();
+        if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+        else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+      });
+      input.addEventListener('blur', function () { finish(true); });
+    }
+    function onSbPointerMove(ev) {
+      if (!sbDrag) return;
+      var dx = ev.clientX - sbDrag.x;
+      var dy = ev.clientY - sbDrag.y;
+      if (!sbDrag.moved) {
+        if (Math.abs(dx) < 5 && Math.abs(dy) < 5) return;
+        sbDrag.moved = true;
+        sbDrag.item.classList.add('sb-dragging');
+        sbSuppressClick = true;
+        try { sbDrag.item.setPointerCapture(ev.pointerId); } catch (err) { /* ignore */ }
+      }
+      var el = document.elementFromPoint(ev.clientX, ev.clientY);
+      var over = el && el.closest ? el.closest('#sbChips .sb-item.sb-saved') : null;
+      if (!over || over === sbDrag.item) return;
+      var box = $('sbChips');
+      var rect = over.getBoundingClientRect();
+      var ref = ev.clientX < rect.left + rect.width / 2 ? over : over.nextSibling;
+      if (ref !== sbDrag.item) box.insertBefore(sbDrag.item, ref);
+    }
+    function onSbPointerUp() {
+      window.removeEventListener('pointermove', onSbPointerMove);
+      window.removeEventListener('pointerup', onSbPointerUp);
+      window.removeEventListener('pointercancel', onSbPointerUp);
+      var d = sbDrag;
+      sbDrag = null;
+      if (!d) return;
+      d.item.classList.remove('sb-dragging');
+      if (!d.moved) return;
+      var box = $('sbChips');
+      var arr = matStates();
+      var order = [];
+      var nodes = box.querySelectorAll('.sb-item.sb-saved');
+      for (var i = 0; i < nodes.length; i++) {
+        var at = parseInt(nodes[i].dataset.idx, 10);
+        if (at >= 0 && at < arr.length && order.indexOf(arr[at]) < 0) order.push(arr[at]);
+      }
+      for (var j = 0; j < arr.length; j++) if (order.indexOf(arr[j]) < 0) order.push(arr[j]);
+      viewerCfg.states[matKey] = order;
+      scheduleSave();
+      renderStateBar();
+      if (sbSuppressTimer) clearTimeout(sbSuppressTimer);
+      sbSuppressTimer = setTimeout(function () {
+        sbSuppressClick = false;
+        sbSuppressTimer = 0;
+      }, 150);
+      showToast('已调整状态顺序');
+    }
     function renderStateBar() {
       var box = $('sbChips');
       if (!box) return;
@@ -1271,13 +1365,29 @@
       arr.forEach(function (st, idx) {
         var active = stateMatches(st);
         var item = document.createElement('span');
-        item.className = 'sb-item' + (active ? ' active' : '');
+        item.className = 'sb-item sb-saved' + (active ? ' active' : '');
+        item.dataset.idx = String(idx);
         var btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'sb-chip';
         btn.textContent = st.name || ('状态 ' + (idx + 1));
-        btn.title = '只显示该状态保存的材质（' + ((st.visible && st.visible.length) || 0) + ' 项）';
-        btn.addEventListener('click', function () { applyVisibleNames(st.visible || []); });
+        btn.title = (active ? '再次点击可重命名' : '只显示该状态保存的材质（' + ((st.visible && st.visible.length) || 0) + ' 项）') +
+          ' · 按住拖动可调整顺序';
+        btn.addEventListener('click', function () {
+          if (sbSuppressClick) return;
+          if (stateMatches(st)) { beginStateRename(item, btn, st); return; }
+          applyVisibleNames(st.visible || []);
+        });
+        item.addEventListener('pointerdown', function (ev) {
+          if (ev.button !== 0 || sbDrag) return;
+          var t = ev.target;
+          if (t && t.closest && (t.closest('.sb-x') || t.closest('input'))) return;
+          if (box.querySelector('input.sb-rename')) return;
+          sbDrag = { item: item, x: ev.clientX, y: ev.clientY, moved: false };
+          window.addEventListener('pointermove', onSbPointerMove);
+          window.addEventListener('pointerup', onSbPointerUp);
+          window.addEventListener('pointercancel', onSbPointerUp);
+        });
         var x = document.createElement('button');
         x.type = 'button';
         x.className = 'sb-x';
