@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模型查看 - ModelBrowser</title>
+<!--MB_TOKEN-->
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0e1014; }
+  body {
+    font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    color: #e8ecf2; user-select: none;
+    background:
+      radial-gradient(120% 90% at 50% 12%, #3d4658 0%, #232833 38%, #12151b 72%, #0b0d11 100%);
+  }
+  #c { position: fixed; inset: 0; width: 100%; height: 100%; display: block; outline: none; }
+  #hud {
+    position: fixed; left: 18px; top: 14px; z-index: 6;
+    display: flex; align-items: flex-start; gap: 12px;
+    pointer-events: none; text-shadow: 0 1px 3px rgba(0,0,0,.7);
+  }
+  #backBtn {
+    pointer-events: auto; flex: 0 0 auto;
+    display: inline-flex; align-items: center; gap: 4px;
+    margin-top: 1px; padding: 6px 11px 6px 9px; border-radius: 8px;
+    font-size: 12.5px; color: #d8e3f5; text-decoration: none;
+    background: rgba(16, 20, 28, .62); border: 1px solid rgba(140, 165, 205, .24);
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    transition: background .15s, border-color .15s;
+    text-shadow: none;
+  }
+  #backBtn:hover { background: rgba(60, 90, 150, .5); border-color: rgba(120, 160, 240, .55); color: #fff; }
+  #hud .hud-text { min-width: 0; }
+  #hud .name { font-size: 16px; font-weight: 600; letter-spacing: .3px; max-width: 46vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #hud .meta { margin-top: 4px; font-size: 12px; color: #a9b3c4; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 14px; text-align: center;
+    font-size: 12px; color: #9aa5b5; pointer-events: none;
+    text-shadow: 0 1px 3px rgba(0,0,0,.8); z-index: 4;
+  }
+  #err {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    max-width: 70%; padding: 16px 20px; border-radius: 10px; display: none;
+    background: rgba(70, 20, 24, .92); color: #ffd9dc; font-size: 13px; white-space: pre-wrap;
+    z-index: 30; word-break: break-word;
+  }
+  #err.show { display: block; }
+
+  /* --------------------------------------------------------- side panel -- */
+  #matPanel {
+    position: fixed; right: 16px; top: 16px; width: 272px; max-height: calc(100vh - 32px);
+    display: none; flex-direction: column; z-index: 5;
+    background: rgba(15, 19, 27, .86); border: 1px solid rgba(140, 165, 205, .22);
+    border-radius: 11px; box-shadow: 0 10px 30px rgba(0, 0, 0, .45);
+    backdrop-filter: blur(9px); -webkit-backdrop-filter: blur(9px);
+    font-size: 12px; color: #dfe6f2; user-select: none;
+  }
+  #matPanel.show { display: flex; }
+  .mp-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 9px 10px 8px 12px; border-bottom: 1px solid rgba(140, 165, 205, .16);
+  }
+  .mp-head b { font-size: 12.5px; font-weight: 600; letter-spacing: .3px; }
+  .mp-head button {
+    width: 22px; height: 22px; border: 0; border-radius: 6px; padding: 0;
+    background: rgba(255, 255, 255, .08); color: #cfd8e8; cursor: pointer;
+    font-size: 14px; line-height: 20px;
+  }
+  .mp-head button:hover { background: rgba(120, 150, 210, .3); }
+  #mpBody { display: flex; flex-direction: column; min-height: 0; gap: 7px; padding: 8px; }
+  #matPanel.collapsed #mpBody { display: none; }
+  #mpSearch {
+    width: 100%; box-sizing: border-box; background: rgba(255, 255, 255, .06);
+    border: 1px solid rgba(140, 165, 205, .2); border-radius: 6px; color: #e8ecf2;
+    padding: 5px 8px; font-size: 12px; outline: none;
+  }
+  #mpSearch:focus { border-color: #5b8fe8; }
+  #mpList {
+    overflow-y: auto; min-height: 0; max-height: min(34vh, 340px);
+    display: flex; flex-direction: column; gap: 1px;
+  }
+
+  /* ------------------------------------------------------------- lights -- */
+  #lightBox {
+    display: flex; flex-direction: column; gap: 3px; padding-bottom: 8px;
+    border-bottom: 1px solid rgba(140, 165, 205, .14);
+  }
+  .lt-head { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; }
+  .lt-head b { font-size: 12px; font-weight: 600; color: #ccd7e9; letter-spacing: .2px; flex: 0 0 auto; }
+  .lt-dirty { font-size: 10.5px; color: #e6b65c; flex: 0 0 auto; }
+  .src-pill {
+    margin-left: auto; font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+    border: 1px solid rgba(140, 165, 205, .3); color: #a9b6cb; white-space: nowrap;
+  }
+  .src-pill.model { color: #9ec7ff; border-color: rgba(110, 160, 250, .5); background: rgba(80, 130, 240, .16); }
+  .src-pill.global { color: #d4b6ff; border-color: rgba(170, 130, 250, .45); background: rgba(140, 100, 240, .14); }
+  .src-pill.builtin { color: #b6c2d6; border-color: rgba(140, 165, 205, .28); background: rgba(255, 255, 255, .04); }
+  .lt-row { display: flex; align-items: center; gap: 6px; height: 22px; }
+  .lt-name { flex: 0 0 40px; color: #c3cedf; font-size: 11.5px; }
+  .lt-row input[type=range] { flex: 1 1 auto; min-width: 0; height: 14px; margin: 0; accent-color: #6fa0f5; cursor: pointer; }
+  .lt-val { flex: 0 0 26px; text-align: right; color: #8d99ad; font-size: 10.5px; font-variant-numeric: tabular-nums; }
+  .lt-row input[type=color] {
+    flex: 0 0 22px; width: 22px; height: 18px; padding: 0; cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, .25); border-radius: 4px; background: none;
+  }
+  .lt-row input[type=color]::-webkit-color-swatch-wrapper { padding: 0; }
+  .lt-row input[type=color]::-webkit-color-swatch { border: 0; border-radius: 3px; }
+  .lt-sp { flex: 0 0 22px; }
+  .lt-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  .lt-actions button {
+    border: 0; border-radius: 6px; background: rgba(255, 255, 255, .08);
+    color: #d3deee; font-size: 11px; padding: 4px 8px; cursor: pointer;
+    transition: background .15s, opacity .15s;
+  }
+  .lt-actions button:hover { background: rgba(120, 150, 210, .32); }
+  .lt-actions button.pri { background: #3f78e6; color: #fff; }
+  .lt-actions button.pri:hover { background: #4d87f3; }
+  .lt-actions button:disabled { opacity: .45; cursor: default; }
+  .lt-status { min-height: 14px; margin-top: 4px; font-size: 10.8px; line-height: 1.4; color: #8d99ad; word-break: break-word; }
+  .lt-status.ok { color: #7fdcae; }
+  .lt-status.err { color: #f39898; }
+  .lt-status.warn { color: #e9c173; }
+
+  /* ---------------------------------------------------------- material -- */
+  .mp-row {
+    display: flex; align-items: center; gap: 6px; padding: 3px 4px;
+    border-radius: 5px; cursor: pointer;
+  }
+  .mp-row:hover { background: rgba(120, 150, 210, .14); }
+  .mp-row.off { opacity: .42; }
+  .mp-row input { margin: 0; accent-color: #4a86ee; cursor: pointer; }
+  .mp-sw {
+    width: 10px; height: 10px; border-radius: 2px; flex: 0 0 10px;
+    border: 1px solid rgba(255, 255, 255, .25); box-sizing: border-box;
+  }
+  .mp-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mp-tri { flex: 0 0 auto; color: #8d99ad; font-size: 11px; }
+  .mp-foot { display: flex; align-items: center; gap: 6px; padding-top: 2px; }
+  .mp-foot button {
+    border: 0; border-radius: 6px; background: rgba(255, 255, 255, .09);
+    color: #d6dfee; padding: 4px 9px; font-size: 11.5px; cursor: pointer;
+  }
+  .mp-foot button:hover { background: rgba(120, 150, 210, .28); }
+  #mpCount { margin-left: auto; color: #93a0b5; font-size: 11px; }
+
+  /* ------------------------------------------------------ thumbnail mode -- */
+  body.thumb { background: radial-gradient(115% 85% at 50% 10%, #46506a 0%, #283043 36%, #141821 72%, #0a0c11 100%); }
+  body.thumb #hud, body.thumb #hint, body.thumb #matPanel { display: none !important; }
+</style>
+<script src="/libs/three.min.js"></script>
+<script src="/libs/GLTFLoader.js"></script>
+<script src="/libs/OrbitControls.js"></script>
+</head>
+<body>
+<canvas id="c" tabindex="0"></canvas>
+
+<div id="hud">
+  <a id="backBtn" href="/" title="返回模型库（Esc）">← 模型库</a>
+  <div class="hud-text">
+    <div class="name" id="hudName">加载中…</div>
+    <div class="meta" id="hudMeta"></div>
+  </div>
+</div>
+<div id="hint">左键旋转 · 滚轮缩放 · 右键平移 · 双击复位 · R 复位 · A 自动旋转 · Esc 返回模型库</div>
+
+<aside id="matPanel">
+  <div class="mp-head"><b>光照 / 材质</b><button id="mpToggle" type="button" title="折叠 / 展开">−</button></div>
+  <div id="mpBody">
+    <div id="lightBox">
+      <div class="lt-head">
+        <b>四点棚拍</b>
+        <span id="ltDirty" class="lt-dirty" hidden>● 未保存</span>
+        <span id="ltSource" class="src-pill builtin">内置默认</span>
+      </div>
+      <div id="ltRows"></div>
+      <div class="lt-actions">
+        <button id="ltReset" type="button" title="恢复内置默认数值（需保存才会持久化）">重置</button>
+        <button id="btnSaveModel" type="button" class="pri" title="保存为本模型的独立光照配置">保存为此模型</button>
+        <button id="btnSaveGlobal" type="button" title="设为全局默认，供没有独立配置的模型使用">设为全局默认</button>
+        <button id="btnClearModel" type="button" hidden title="删除本模型的独立配置，改用全局或内置默认">清除模型专属</button>
+      </div>
+      <div id="ltStatus" class="lt-status"></div>
+    </div>
+    <input id="mpSearch" type="search" placeholder="筛选材质名…" autocomplete="off">
+    <div id="mpList"></div>
+    <div class="mp-foot">
+      <button id="mpAll" type="button">全部显示</button>
+      <button id="mpNone" type="button">全部隐藏</button>
+      <span id="mpCount"></span>
+    </div>
+  </div>
+</aside>
+
+<div id="err"></div>
+<script src="/js/viewer.js"></script>
+</body>
+</html>

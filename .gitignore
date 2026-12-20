@@ -1,0 +1,19 @@
+# Build output
+src/**/bin/
+src/**/obj/
+publish/
+
+# Runtime data (models, thumbnails, logs, temp files)
+data/
+publish/data/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local editor / OS files
+.vs/
+.idea/
+*.user
+Thumbs.db
+desktop.ini

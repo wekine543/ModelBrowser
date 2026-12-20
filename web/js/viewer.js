@@ -1,0 +1,707 @@
+(function () {
+  'use strict';
+
+  var params = new URLSearchParams(location.search);
+  var isThumb = params.get('thumb') === '1';
+  var token = window.__MB_TOKEN__ || params.get('t') || '';
+  var pathMatch = location.pathname.match(/^\/view\/([^\/]+)\/?$/);
+  var modelId = pathMatch ? decodeURIComponent(pathMatch[1]) : (params.get('id') || '');
+  if (isThumb) document.body.classList.add('thumb');
+
+  var $ = function (id) { return document.getElementById(id); };
+  var ID_RX = /^\d{8}-\d{6}-[0-9a-f]{4}$/;
+
+  function showErr(msg) {
+    var el = $('err');
+    if (!el) return;
+    el.textContent = String(msg || '未知错误');
+    el.classList.add('show');
+  }
+  function hideErr() {
+    var el = $('err');
+    if (el) el.classList.remove('show');
+  }
+
+  if (!ID_RX.test(modelId)) {
+    showErr('无效的模型地址');
+    return;
+  }
+
+  function api(path, opts) {
+    opts = opts || {};
+    opts.headers = Object.assign({ 'X-MB-Token': token }, opts.headers || {});
+    return fetch(path, opts).then(function (r) {
+      return r.json().catch(function () { return null; }).then(function (j) {
+        if (!r.ok) {
+          var e = new Error((j && j.error) || ('HTTP ' + r.status));
+          e.status = r.status;
+          throw e;
+        }
+        return j;
+      });
+    });
+  }
+
+  // ---- local UI state: hidden materials + panel fold (per browser) --------
+  var UI_KEY = 'mb_viewer_cfg_v1';
+  var viewerCfg = { hidden: {}, collapsed: false };
+  try {
+    var savedUi = JSON.parse(localStorage.getItem(UI_KEY) || 'null');
+    if (savedUi && typeof savedUi === 'object') {
+      if (savedUi.hidden && typeof savedUi.hidden === 'object') viewerCfg.hidden = savedUi.hidden;
+      viewerCfg.collapsed = !!savedUi.collapsed;
+    }
+  } catch (e) { /* storage blocked */ }
+  var saveTimer = 0;
+  function scheduleSave() {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(function () {
+      saveTimer = 0;
+      try { localStorage.setItem(UI_KEY, JSON.stringify(viewerCfg)); } catch (e) { /* ignore */ }
+    }, 150);
+  }
+
+  // ---- renderer / scene ---------------------------------------------------
+  var renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas: $('c'), antialias: true, alpha: true, preserveDrawingBuffer: true });
+  } catch (e) {
+    showErr('WebGL 不可用：' + e.message);
+    return;
+  }
+  renderer.setPixelRatio(isThumb ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setClearColor(0x000000, 0);
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 0.94;
+
+  var scene = new THREE.Scene();
+  var camera = new THREE.PerspectiveCamera(30, 1, 0.005, 200);
+  camera.position.set(0, 1, 3.2);
+
+  var controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.rotateSpeed = 0.85;
+  controls.zoomSpeed = 0.9;
+  controls.panSpeed = 0.8;
+  controls.autoRotateSpeed = 1.2;
+  controls.screenSpacePanning = true;
+  controls.enabled = !isThumb;
+
+  // ---- soft studio environment (procedural equirect) ----------------------
+  function buildEnvironment() {
+    var c = document.createElement('canvas');
+    c.width = 1024; c.height = 512;
+    var g = c.getContext('2d');
+    var grd = g.createLinearGradient(0, 0, 0, 512);
+    grd.addColorStop(0.00, '#3f4860');
+    grd.addColorStop(0.36, '#7d8698');
+    grd.addColorStop(0.49, '#d9d2c8');
+    grd.addColorStop(0.54, '#6d7079');
+    grd.addColorStop(0.72, '#4a4e58');
+    grd.addColorStop(1.00, '#1f2228');
+    g.fillStyle = grd; g.fillRect(0, 0, 1024, 512);
+    function blob(x, y, rx, ry, a) {
+      var rg = g.createRadialGradient(x, y, 0, x, y, rx);
+      rg.addColorStop(0, 'rgba(255,255,255,' + a + ')');
+      rg.addColorStop(0.55, 'rgba(255,255,255,' + (a * 0.55) + ')');
+      rg.addColorStop(1, 'rgba(255,255,255,0)');
+      g.save(); g.translate(x, y); g.scale(1, ry / rx); g.translate(-x, -y);
+      g.fillStyle = rg; g.beginPath(); g.arc(x, y, rx, 0, Math.PI * 2); g.fill(); g.restore();
+    }
+    blob(250, 120, 190, 105, 0.95);   // key softbox, front-left-high
+    blob(520, 150, 220, 70, 0.45);    // top strip
+    blob(800, 170, 130, 95, 0.55);    // fill, front-right
+    blob(640, 120, 90, 70, 0.5);      // rim behind-right
+    var tex = new THREE.CanvasTexture(c);
+    tex.mapping = THREE.EquirectangularReflectionMapping;
+    tex.encoding = THREE.sRGBEncoding;
+    var pm = new THREE.PMREMGenerator(renderer);
+    var env = pm.fromEquirectangular(tex).texture;
+    pm.dispose();
+    tex.dispose();
+    return env;
+  }
+  scene.environment = buildEnvironment();
+
+  // ---- four-point studio rig: key + fill + back rim + top ----------------
+  var keyLight = new THREE.DirectionalLight(0xfff0dc, 2.05);
+  keyLight.position.set(2.4, 3.6, 3.2);
+  scene.add(keyLight);
+
+  var fillLight = new THREE.DirectionalLight(0xb9d0ff, 0.52);
+  fillLight.position.set(-3.2, 1.2, 2.6);
+  scene.add(fillLight);
+
+  var rimLight = new THREE.DirectionalLight(0xd8e5ff, 1.65);
+  rimLight.position.set(-1.9, 2.9, -3.3);
+  scene.add(rimLight);
+
+  var kickLight = new THREE.DirectionalLight(0xffe6cc, 0.7);
+  kickLight.position.set(2.8, 1.9, -2.7);
+  scene.add(kickLight);
+
+  var topLight = new THREE.DirectionalLight(0xfff7ec, 0.72);
+  topLight.position.set(0.3, 5.0, -0.5);
+  scene.add(topLight);
+
+  var hemiBase = 0.26;
+  var hemiLight = new THREE.HemisphereLight(0xd2e0f7, 0x2a2724, hemiBase);
+  scene.add(hemiLight);
+  var envIntensity = 0.5;
+  var ambientMult = 1;
+
+  var lightRig = [
+    { id: 'key', name: '主光', lights: [keyLight], base: [2.05], baseColor: [0xfff0dc] },
+    { id: 'fill', name: '补光', lights: [fillLight], base: [0.52], baseColor: [0xb9d0ff] },
+    { id: 'rim', name: '轮廓光', lights: [rimLight, kickLight], base: [1.65, 0.7], baseColor: [0xd8e5ff, 0xffe6cc] },
+    { id: 'top', name: '顶光', lights: [topLight], base: [0.72], baseColor: [0xfff7ec] }
+  ];
+
+  // Matches the server-side builtin preset (LightingStore.CreateBuiltin).
+  var BUILTIN = {
+    version: 1,
+    ambient: 1,
+    exposure: 0.94,
+    lights: [
+      { id: 'key', m: 1, c: '#fff0dc' },
+      { id: 'fill', m: 1, c: '#b9d0ff' },
+      { id: 'rim', m: 1, c: '#d8e5ff' },
+      { id: 'top', m: 1, c: '#fff7ec' }
+    ]
+  };
+
+  function cloneCfg(c) {
+    c = c || BUILTIN;
+    return {
+      version: 1,
+      ambient: c.ambient,
+      exposure: c.exposure,
+      lights: (c.lights || []).map(function (l) { return { id: l.id, m: l.m, c: l.c }; })
+    };
+  }
+  function round2(v) { return Math.round(v * 100) / 100; }
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function findLight(cfg, id) {
+    var lights = (cfg && cfg.lights) || [];
+    for (var i = 0; i < lights.length; i++) if (lights[i].id === id) return lights[i];
+    return null;
+  }
+  function defaultColorHex(g) { return '#' + new THREE.Color(g.baseColor[0]).getHexString(); }
+
+  function applyGroupIntensity(g, m) {
+    m = clamp(m, 0, 3);
+    for (var i = 0; i < g.lights.length; i++) g.lights[i].intensity = g.base[i] * m;
+  }
+  // A rim colour equal to the default means "not customised": the two rim
+  // lights keep their distinct cool / warm colours.
+  function applyGroupColor(g, hex) {
+    var def = defaultColorHex(g);
+    if (g.id === 'rim' && String(hex).toLowerCase() === def.toLowerCase()) {
+      for (var i = 0; i < g.lights.length; i++) g.lights[i].color.setHex(g.baseColor[i]);
+    } else {
+      for (var j = 0; j < g.lights.length; j++) g.lights[j].color.set(hex);
+    }
+  }
+
+  var model = null;
+
+  function applyAmbient(v) {
+    v = clamp(v, 0, 3);
+    ambientMult = v;
+    hemiLight.intensity = hemiBase * v;
+    envIntensity = 0.5 * v;
+    if (model) {
+      model.traverse(function (o) {
+        if (!o.isMesh) return;
+        var ms = Array.isArray(o.material) ? o.material : [o.material];
+        ms.forEach(function (m) { if (m && 'envMapIntensity' in m) m.envMapIntensity = envIntensity; });
+      });
+    }
+  }
+
+  // ---- lighting panel -----------------------------------------------------
+  var rigCtl = {};
+  var applying = false;
+  var state = {
+    loaded: false,
+    source: 'builtin',
+    config: cloneCfg(BUILTIN),
+    builtin: cloneCfg(BUILTIN),
+    hasModel: false,
+    hasGlobal: false,
+    warnings: []
+  };
+
+  (function buildLightControls() {
+    var rows = $('ltRows');
+    rows.innerHTML = '';
+    lightRig.forEach(function (g) {
+      var row = document.createElement('div');
+      row.className = 'lt-row';
+      var nm = document.createElement('span');
+      nm.className = 'lt-name'; nm.textContent = g.name;
+      var rg = document.createElement('input');
+      rg.type = 'range'; rg.min = '0'; rg.max = '3'; rg.step = '0.05'; rg.value = '1';
+      rg.title = g.name + '亮度倍数（0 关闭，1 默认）';
+      var val = document.createElement('span');
+      val.className = 'lt-val'; val.textContent = '1.00';
+      var col = document.createElement('input');
+      col.type = 'color'; col.title = g.name + '颜色'; col.value = defaultColorHex(g);
+      row.appendChild(nm); row.appendChild(rg); row.appendChild(val); row.appendChild(col);
+      rows.appendChild(row);
+      rigCtl[g.id] = { g: g, rg: rg, val: val, col: col };
+      rg.addEventListener('input', function () {
+        var m = parseFloat(rg.value);
+        val.textContent = m.toFixed(2);
+        applyGroupIntensity(g, m);
+        if (!applying) updateDirty();
+      });
+      col.addEventListener('input', function () {
+        applyGroupColor(g, col.value);
+        if (!applying) updateDirty();
+      });
+    });
+
+    function addSceneRow(name, title, min, max, step, onInput) {
+      var row = document.createElement('div');
+      row.className = 'lt-row';
+      var nm = document.createElement('span');
+      nm.className = 'lt-name'; nm.textContent = name;
+      var rg = document.createElement('input');
+      rg.type = 'range'; rg.min = String(min); rg.max = String(max); rg.step = String(step);
+      rg.title = title;
+      var val = document.createElement('span');
+      val.className = 'lt-val';
+      var sp = document.createElement('span');
+      sp.className = 'lt-sp';
+      row.appendChild(nm); row.appendChild(rg); row.appendChild(val); row.appendChild(sp);
+      rows.appendChild(row);
+      var ctl = {
+        rg: rg,
+        val: val,
+        set: function (v) {
+          v = Number(v);
+          rg.value = String(v);
+          val.textContent = v.toFixed(2);
+          onInput(v);
+        }
+      };
+      rg.addEventListener('input', function () {
+        var v = parseFloat(rg.value);
+        val.textContent = v.toFixed(2);
+        onInput(v);
+        if (!applying) updateDirty();
+      });
+      return ctl;
+    }
+    rigCtl.ambient = addSceneRow('环境光', '环境反射与半球补光倍数（0 关闭，1 默认）', 0, 3, 0.05, function (v) { applyAmbient(v); });
+    rigCtl.exposure = addSceneRow('曝光', '整体曝光（ACES 色调映射）', 0.3, 2.0, 0.02, function (v) { renderer.toneMappingExposure = v; });
+  })();
+
+  function panelConfig() {
+    return {
+      version: 1,
+      lights: lightRig.map(function (g) {
+        var c = rigCtl[g.id];
+        return {
+          id: g.id,
+          m: round2(clamp(parseFloat(c.rg.value) || 0, 0, 3)),
+          c: String(c.col.value).toLowerCase()
+        };
+      }),
+      ambient: round2(clamp(parseFloat(rigCtl.ambient.rg.value) || 0, 0, 3)),
+      exposure: round2(clamp(parseFloat(rigCtl.exposure.rg.value) || 0.94, 0.3, 2.0))
+    };
+  }
+
+  function cfgSignature(cfg) {
+    if (!cfg) return '';
+    var parts = lightRig.map(function (g) {
+      var it = findLight(cfg, g.id);
+      var m = it && typeof it.m === 'number' && isFinite(it.m) ? round2(clamp(it.m, 0, 3)) : 1;
+      var c = it && /^#[0-9a-fA-F]{6}$/.test(it.c || '') ? String(it.c).toLowerCase() : defaultColorHex(g);
+      return g.id + ':' + m.toFixed(2) + ':' + c;
+    });
+    var amb = typeof cfg.ambient === 'number' && isFinite(cfg.ambient) ? round2(clamp(cfg.ambient, 0, 3)) : 1;
+    var exp = typeof cfg.exposure === 'number' && isFinite(cfg.exposure) ? round2(clamp(cfg.exposure, 0.3, 2.0)) : 0.94;
+    return parts.join(',') + '|' + amb.toFixed(2) + '|' + exp.toFixed(2);
+  }
+
+  function updateDirty() {
+    if (isThumb) return;
+    var dirty = state.loaded && cfgSignature(panelConfig()) !== cfgSignature(state.config);
+    $('ltDirty').hidden = !dirty;
+  }
+  function setStatus(msg, kind) {
+    var el = $('ltStatus');
+    el.textContent = msg || '';
+    el.className = 'lt-status' + (kind ? ' ' + kind : '');
+  }
+  function setSourceBadge(src) {
+    var labels = { model: '模型专属', global: '全局默认', builtin: '内置默认' };
+    var el = $('ltSource');
+    el.textContent = labels[src] || '—';
+    el.className = 'src-pill ' + (src || 'builtin');
+  }
+
+  function applyConfig(cfg) {
+    applying = true;
+    try {
+      lightRig.forEach(function (g) {
+        var it = findLight(cfg, g.id);
+        var c = rigCtl[g.id];
+        var m = it && typeof it.m === 'number' && isFinite(it.m) ? clamp(it.m, 0, 3) : 1;
+        var hex = it && /^#[0-9a-fA-F]{6}$/.test(it.c || '') ? String(it.c).toLowerCase() : defaultColorHex(g);
+        c.rg.value = String(m);
+        c.val.textContent = m.toFixed(2);
+        c.col.value = hex;
+        applyGroupIntensity(g, m);
+        applyGroupColor(g, hex);
+      });
+      var amb = typeof cfg.ambient === 'number' && isFinite(cfg.ambient) ? clamp(cfg.ambient, 0, 3) : 1;
+      rigCtl.ambient.set(amb);
+      var exp = typeof cfg.exposure === 'number' && isFinite(cfg.exposure) ? clamp(cfg.exposure, 0.3, 2.0) : 0.94;
+      rigCtl.exposure.set(exp);
+    } finally {
+      applying = false;
+    }
+    updateDirty();
+  }
+
+  function applyLightingState(res) {
+    state.loaded = true;
+    state.source = res && res.source ? res.source : 'builtin';
+    state.config = cloneCfg(res && res.config ? res.config : BUILTIN);
+    state.builtin = cloneCfg(res && res.builtin ? res.builtin : BUILTIN);
+    state.hasModel = !!(res && res.hasModel);
+    state.hasGlobal = !!(res && res.hasGlobal);
+    state.warnings = (res && res.warnings) || [];
+    applyConfig(state.config);
+    setSourceBadge(state.source);
+    $('btnClearModel').hidden = isThumb || !state.hasModel;
+    if (state.warnings.length) setStatus(state.warnings.join('；'), 'warn');
+    else setStatus('', '');
+  }
+
+  function refreshLightingMeta(res) {
+    state.loaded = true;
+    state.source = res && res.source ? res.source : state.source;
+    state.config = cloneCfg(res && res.config ? res.config : state.config);
+    state.builtin = cloneCfg(res && res.builtin ? res.builtin : state.builtin);
+    state.hasModel = !!(res && res.hasModel);
+    state.hasGlobal = !!(res && res.hasGlobal);
+    state.warnings = (res && res.warnings) || [];
+    setSourceBadge(state.source);
+    $('btnClearModel').hidden = isThumb || !state.hasModel;
+    updateDirty();
+  }
+
+  var busy = false;
+  function setPanelBusy(b) {
+    busy = b;
+    ['ltReset', 'btnSaveModel', 'btnSaveGlobal', 'btnClearModel'].forEach(function (id) {
+      var el = $(id);
+      if (el) el.disabled = b;
+    });
+  }
+  function runAction(fn) {
+    return function () {
+      if (busy) return;
+      setPanelBusy(true);
+      Promise.resolve().then(fn).catch(function (e) {
+        setStatus('操作失败：' + (e && e.message ? e.message : e), 'err');
+      }).then(function () { setPanelBusy(false); });
+    };
+  }
+
+  if (!isThumb) {
+    $('ltReset').addEventListener('click', function () {
+      applyConfig(state.builtin || BUILTIN);
+      setStatus('已恢复内置默认数值（尚未保存）', '');
+    });
+    $('btnSaveModel').addEventListener('click', runAction(function () {
+      return api('/api/models/' + encodeURIComponent(modelId) + '/lighting', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(panelConfig())
+      }).then(function (res) {
+        applyLightingState(res);
+        setStatus('已保存为本模型的专属光照', 'ok');
+      });
+    }));
+    $('btnSaveGlobal').addEventListener('click', runAction(function () {
+      return api('/api/config/lighting', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(panelConfig())
+      }).then(function () {
+        return api('/api/models/' + encodeURIComponent(modelId) + '/lighting');
+      }).then(function (res) {
+        var stillModel = res.hasModel && res.source === 'model';
+        refreshLightingMeta(res);
+        if (stillModel) setStatus('已设为全局默认；本模型仍使用专属配置', 'ok');
+        else setStatus('已设为全局默认光照', 'ok');
+      });
+    }));
+    $('btnClearModel').addEventListener('click', runAction(function () {
+      return api('/api/models/' + encodeURIComponent(modelId) + '/lighting', { method: 'DELETE' }).then(function (res) {
+        applyLightingState(res);
+        setStatus('已清除模型专属配置，当前使用' + (res.source === 'global' ? '全局默认' : '内置默认'), 'ok');
+      });
+    }));
+
+    $('mpToggle').addEventListener('click', function () {
+      var collapsed = $('matPanel').classList.toggle('collapsed');
+      this.textContent = collapsed ? '+' : '−';
+      viewerCfg.collapsed = collapsed;
+      scheduleSave();
+    });
+  }
+
+  // ---- material visibility panel (localStorage per model) -----------------
+  function buildMaterialPanel(root, matKey) {
+    var list = $('mpList');
+    list.innerHTML = '';
+    var hiddenNames = (viewerCfg.hidden && viewerCfg.hidden[matKey]) || [];
+    var entries = [], byMat = {};
+    root.traverse(function (o) {
+      if (!o.isMesh || !o.geometry) return;
+      var g = o.geometry, pos = g.attributes.position;
+      var tri = ((g.index ? g.index.count : (pos ? pos.count : 0)) / 3) | 0;
+      var mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (var i = 0; i < mats.length; i++) {
+        var m = mats[i];
+        if (!m) continue;
+        var e = byMat[m.uuid];
+        if (!e) {
+          var nm = m.name || '(未命名)';
+          e = { mat: m, name: nm, short: nm.replace(/^m\d+_/, ''), tris: 0 };
+          byMat[m.uuid] = e;
+          entries.push(e);
+        }
+        e.tris += tri;
+      }
+    });
+    entries.sort(function (a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; });
+
+    function refreshCount() {
+      var hid = 0;
+      for (var i = 0; i < entries.length; i++) if (entries[i].mat.visible === false) hid++;
+      $('mpCount').textContent = '隐藏 ' + hid + ' / ' + entries.length;
+    }
+    function persistHidden() {
+      var hid = [];
+      for (var i = 0; i < entries.length; i++) if (entries[i].mat.visible === false) hid.push(entries[i].name);
+      if (!viewerCfg.hidden || typeof viewerCfg.hidden !== 'object') viewerCfg.hidden = {};
+      if (hid.length) viewerCfg.hidden[matKey] = hid;
+      else delete viewerCfg.hidden[matKey];
+      scheduleSave();
+    }
+    entries.forEach(function (e) {
+      var vis = hiddenNames.indexOf(e.name) < 0;
+      e.mat.visible = vis;
+      var row = document.createElement('label');
+      row.className = 'mp-row' + (vis ? '' : ' off');
+      row.title = e.name + ' · ' + e.tris.toLocaleString() + ' 三角面';
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = vis;
+      var sw = document.createElement('span');
+      sw.className = 'mp-sw';
+      if (e.mat.color) sw.style.background = '#' + e.mat.color.getHexString();
+      var nm = document.createElement('span');
+      nm.className = 'mp-name';
+      nm.textContent = e.short;
+      var tr = document.createElement('span');
+      tr.className = 'mp-tri';
+      tr.textContent = e.tris >= 1000 ? Math.round(e.tris / 1000) + 'k' : String(e.tris);
+      row.appendChild(cb); row.appendChild(sw); row.appendChild(nm); row.appendChild(tr);
+      cb.addEventListener('change', function () {
+        e.mat.visible = cb.checked;
+        row.classList.toggle('off', !cb.checked);
+        refreshCount();
+        persistHidden();
+      });
+      e._cb = cb; e._row = row;
+      list.appendChild(row);
+    });
+    function setAll(v) {
+      entries.forEach(function (e) {
+        e.mat.visible = v;
+        e._cb.checked = v;
+        e._row.classList.toggle('off', !v);
+      });
+      refreshCount();
+      persistHidden();
+    }
+    $('mpAll').onclick = function () { setAll(true); };
+    $('mpNone').onclick = function () { setAll(false); };
+    $('mpSearch').value = '';
+    $('mpSearch').oninput = function () {
+      var q = $('mpSearch').value.trim().toLowerCase();
+      entries.forEach(function (e) {
+        var hit = !q || e.short.toLowerCase().indexOf(q) >= 0 || e.name.toLowerCase().indexOf(q) >= 0;
+        e._row.style.display = hit ? '' : 'none';
+      });
+    };
+    refreshCount();
+  }
+
+  // ---- camera / model -----------------------------------------------------
+  var home = { pos: new THREE.Vector3(), target: new THREE.Vector3() };
+  var modelLoaded = false;
+  var summaryInfo = null;
+
+  function resetView() {
+    if (!modelLoaded) return;
+    camera.position.copy(home.pos);
+    controls.target.copy(home.target);
+    controls.update();
+  }
+
+  function fmtNum(n) { return Math.round(n || 0).toLocaleString('en-US'); }
+
+  function updateHud(summary, computed) {
+    if (isThumb) return;
+    if (summary && summary.name) {
+      $('hudName').textContent = summary.name;
+      document.title = summary.name + ' - ModelBrowser';
+    }
+    var g = summary && summary.glb ? summary.glb : null;
+    var tris = (g && g.triangles) || (computed ? computed.tris : 0);
+    var verts = (g && g.vertices) || (computed ? computed.verts : 0);
+    var meshes = (g && g.meshes) || (computed ? computed.meshes : 0);
+    if (!tris && !verts) return;
+    $('hudMeta').textContent = fmtNum(tris) + ' 三角面 · ' + fmtNum(verts) + ' 顶点 · ' + fmtNum(meshes) + ' 网格';
+  }
+
+  function onModelLoaded(gltf) {
+    hideErr();
+    if (model) {
+      scene.remove(model);
+      model.traverse(function (o) { if (o.isMesh && o.geometry) o.geometry.dispose(); });
+      model = null;
+    }
+    model = gltf.scene || gltf.scenes[0];
+    var tris = 0, verts = 0, meshes = 0;
+    model.traverse(function (o) {
+      if (!o.isMesh) return;
+      meshes++;
+      var g = o.geometry;
+      var pos = g.attributes.position;
+      if (pos) verts += pos.count;
+      tris += (g.index ? g.index.count : (pos ? pos.count : 0)) / 3;
+      var mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach(function (m) {
+        if (!m) return;
+        m.visible = true;
+        if (m.transparent) m.depthWrite = false;
+        if ('envMapIntensity' in m) m.envMapIntensity = envIntensity;
+        if (m.map) m.map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+        if (m.normalMap) m.normalMap.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+        m.needsUpdate = true;
+      });
+    });
+    scene.add(model);
+
+    if (!isThumb) {
+      buildMaterialPanel(model, modelId);
+      $('matPanel').classList.add('show');
+      $('matPanel').classList.toggle('collapsed', !!viewerCfg.collapsed);
+      $('mpToggle').textContent = viewerCfg.collapsed ? '+' : '−';
+    }
+
+    var box = new THREE.Box3().setFromObject(model);
+    var center = box.getCenter(new THREE.Vector3());
+    var size = box.getSize(new THREE.Vector3());
+    var radius = Math.max(size.x, size.y, size.z) * 0.5;
+    var vfov = camera.fov * Math.PI / 180;
+    var aspect = window.innerWidth / Math.max(1, window.innerHeight);
+    var distY = (size.y * 0.5) / Math.tan(vfov / 2);
+    var distX = (size.x * 0.5) / Math.tan(vfov / 2) / aspect;
+    var dist = Math.max(distY, distX * 1.16) * 1.16;
+    if (!isFinite(dist) || dist <= 0) dist = radius * 3 + 0.1;
+
+    // Same framing as the P2cConverter viewer / thumbnails: slight 3/4 front view.
+    var yaw = 15 * Math.PI / 180;
+    var pitch = 4 * Math.PI / 180;
+    var dir = new THREE.Vector3(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)).normalize();
+    home.target.copy(center);
+    home.pos.copy(center).addScaledVector(dir, dist);
+    camera.position.copy(home.pos);
+    camera.near = Math.max(0.001, dist * 0.005);
+    camera.far = dist * 60;
+    camera.lookAt(center);
+    camera.updateProjectionMatrix();
+    controls.target.copy(center);
+    controls.minDistance = radius * 0.08;
+    controls.maxDistance = radius * 40;
+    controls.update();
+
+    updateHud(summaryInfo, { tris: tris, verts: verts, meshes: meshes });
+    modelLoaded = true;
+  }
+
+  var loader = new THREE.GLTFLoader();
+  function loadModel() {
+    var url = '/api/models/' + encodeURIComponent(modelId) + '/file/model.glb?t=' + encodeURIComponent(token);
+    loader.load(url, function (gltf) { onModelLoaded(gltf); }, undefined, function (err) {
+      showErr('模型载入失败：' + ((err && err.message) ? err.message : err));
+    });
+  }
+
+  // ---- inputs / shortcuts -------------------------------------------------
+  window.addEventListener('keydown', function (e) {
+    var t = e.target && e.target.tagName;
+    if (t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA') return;
+    if (e.key === 'r' || e.key === 'R') resetView();
+    else if (e.key === 'a' || e.key === 'A') controls.autoRotate = !controls.autoRotate;
+    else if (e.key === 'Escape') location.href = '/';
+  });
+  $('c').addEventListener('dblclick', resetView);
+
+  // ---- resize + render loop ----------------------------------------------
+  function resize() {
+    var w = window.innerWidth, h = window.innerHeight;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / Math.max(1, h);
+    camera.updateProjectionMatrix();
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  var frames = 0;
+  var thumbFrames = 0;
+  function tick() {
+    requestAnimationFrame(tick);
+    controls.update();
+    renderer.render(scene, camera);
+    frames++;
+    if (frames === 3) window.__MB_VIEWER_READY = true;
+    if (isThumb && modelLoaded) {
+      thumbFrames++;
+      if (thumbFrames >= 2) window.__THUMB_READY = true;
+    }
+  }
+  tick();
+
+  // ---- boot ---------------------------------------------------------------
+  if (isThumb) {
+    applyConfig(BUILTIN);
+  } else {
+    Promise.all([
+      api('/api/models/' + encodeURIComponent(modelId)),
+      api('/api/models/' + encodeURIComponent(modelId) + '/lighting')
+    ]).then(function (arr) {
+      summaryInfo = arr[0];
+      updateHud(summaryInfo, null);
+      applyLightingState(arr[1]);
+    }).catch(function (e) {
+      showErr('载入模型信息失败：' + (e && e.message ? e.message : e));
+      applyConfig(BUILTIN);
+    });
+  }
+  loadModel();
+})();
