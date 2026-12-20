@@ -1546,13 +1546,80 @@
   }
 
   // ---- inputs / shortcuts -------------------------------------------------
+  // W/S dolly in/out (like the wheel), A/D pan sideways, Z/X pan up/down,
+  // arrow keys orbit (like left-drag), G toggles auto-rotation, R resets,
+  // Esc returns to the library. Holding Shift speeds up the view keys.
+  var MOVE_BOOST = 2.5;
+  var moveKeys = {};
+  var shiftDown = false;
+  var _kv = new THREE.Vector3();
+  var _ks = new THREE.Spherical();
+  function applyKeyboardView(dt) {
+    if (!controls || controls.enabled === false || dt <= 0) return;
+    var boost = shiftDown ? MOVE_BOOST : 1;
+    var px = (moveKeys.KeyD ? 1 : 0) - (moveKeys.KeyA ? 1 : 0);
+    var py = (moveKeys.KeyZ ? 1 : 0) - (moveKeys.KeyX ? 1 : 0);
+    if (px || py) {
+      var mag = Math.sqrt(px * px + py * py) || 1;
+      var dist = camera.position.distanceTo(controls.target) || 1;
+      var step = dist * 0.55 * controls.panSpeed * boost * dt;
+      var m = camera.matrixWorld.elements;
+      var dx = (m[0] * px + m[4] * py) / mag * step;
+      var dy = (m[1] * px + m[5] * py) / mag * step;
+      var dz = (m[2] * px + m[6] * py) / mag * step;
+      camera.position.x += dx; camera.position.y += dy; camera.position.z += dz;
+      controls.target.x += dx; controls.target.y += dy; controls.target.z += dz;
+    }
+    var rx = (moveKeys.ArrowLeft ? 1 : 0) - (moveKeys.ArrowRight ? 1 : 0);
+    var ry = (moveKeys.ArrowUp ? 1 : 0) - (moveKeys.ArrowDown ? 1 : 0);
+    if (rx || ry) {
+      _kv.copy(camera.position).sub(controls.target);
+      _ks.setFromVector3(_kv);
+      _ks.theta += rx * 1.15 * controls.rotateSpeed * boost * dt;
+      _ks.phi += ry * 0.8 * controls.rotateSpeed * boost * dt;
+      _ks.phi = Math.max(0.02, Math.min(Math.PI - 0.02, _ks.phi));
+      _kv.setFromSpherical(_ks);
+      camera.position.copy(controls.target).add(_kv);
+      camera.lookAt(controls.target);
+    }
+    var pz = (moveKeys.KeyW ? 1 : 0) - (moveKeys.KeyS ? 1 : 0);
+    if (pz) {
+      var d0 = camera.position.distanceTo(controls.target) || 1;
+      // Same per-notch factor as the wheel (0.95), applied smoothly over time.
+      var nd = d0 * Math.pow(0.95, pz * 6 * controls.zoomSpeed * boost * dt);
+      nd = Math.max(controls.minDistance, Math.min(controls.maxDistance, nd));
+      _kv.copy(camera.position).sub(controls.target).multiplyScalar(nd / d0);
+      camera.position.copy(controls.target).add(_kv);
+    }
+  }
+  var MOVE_CODES = { KeyW: 1, KeyA: 1, KeyS: 1, KeyD: 1, KeyZ: 1, KeyX: 1, ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1 };
   window.addEventListener('keydown', function (e) {
+    shiftDown = e.shiftKey;
     var t = e.target && e.target.tagName;
     if (t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA') return;
-    if (e.key === 'r' || e.key === 'R') resetView();
-    else if (e.key === 'a' || e.key === 'A') controls.autoRotate = !controls.autoRotate;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (isThumb) return;
+    if (MOVE_CODES[e.code]) {
+      moveKeys[e.code] = true;
+      e.preventDefault();
+      return;
+    }
+    if (e.code === 'KeyG') {
+      if (e.repeat) return;
+      controls.autoRotate = !controls.autoRotate;
+      showToast('自动旋转：' + (controls.autoRotate ? '开' : '关'));
+    } else if (e.code === 'KeyR') resetView();
     else if (e.key === 'Escape') location.href = '/';
   });
+  window.addEventListener('keyup', function (e) {
+    shiftDown = e.shiftKey;
+    if (MOVE_CODES[e.code]) {
+      delete moveKeys[e.code];
+      var t = e.target && e.target.tagName;
+      if (t !== 'INPUT' && t !== 'SELECT' && t !== 'TEXTAREA') e.preventDefault();
+    }
+  });
+  window.addEventListener('blur', function () { moveKeys = {}; shiftDown = false; });
   $('c').addEventListener('dblclick', resetView);
 
   // ---- resize + render loop ----------------------------------------------
@@ -1568,6 +1635,7 @@
   var frames = 0;
   var thumbFrames = 0;
   var lightingReady = false;
+  var lastTickMs = 0;
   function tick() {
     if (isThumb) {
       // Stop drawing once the thumbnail frames are ready.
@@ -1583,6 +1651,10 @@
       return;
     }
     requestAnimationFrame(tick);
+    var nowMs = performance.now();
+    var dt = lastTickMs ? Math.min(0.05, (nowMs - lastTickMs) / 1000) : 0;
+    lastTickMs = nowMs;
+    applyKeyboardView(dt);
     controls.update();
     renderer.render(scene, camera);
     frames++;
