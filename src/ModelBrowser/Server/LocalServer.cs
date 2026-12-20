@@ -409,6 +409,25 @@ public sealed class LocalServer : IAsyncDisposable
                     return;
                 }
 
+                if (seg.Length == 5 && seg[3] == "materials" && seg[4] == "paste" && method == "POST")
+                {
+                    if (_library.GetSummary(id) == null) { await NotFoundModelAsync(res); return; }
+                    var body = await ReadBodyAsync(req, 256 * 1024);
+                    List<string> targetNames;
+                    try
+                    {
+                        targetNames = GlbInspector.ReadMaterialNames(_library.GetGlbPath(id));
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        await WriteJsonAsync(res, 400, new { error = "读取模型材质列表失败：" + ex.Message });
+                        return;
+                    }
+                    var result = _materials.Paste(id, body, new HashSet<string>(targetNames, StringComparer.Ordinal));
+                    await WriteJsonAsync(res, 200, result);
+                    return;
+                }
+
                 if (seg.Length == 4 && seg[3] == "thumb" && method == "GET")
                 {
                     if (_library.GetSummary(id) == null) { await NotFoundModelAsync(res); return; }

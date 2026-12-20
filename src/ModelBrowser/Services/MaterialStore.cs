@@ -43,6 +43,15 @@ public sealed class MaterialOverridesConfig
     public Dictionary<string, MaterialOverride> Overrides { get; set; } = new();
 }
 
+/// <summary>Outcome of pasting copied overrides onto another model.</summary>
+public sealed class MaterialPasteResult
+{
+    public int Applied { get; set; }
+    public List<string> Matched { get; set; } = new();
+    public List<string> Unmatched { get; set; } = new();
+    public MaterialOverridesConfig Config { get; set; } = new();
+}
+
 /// <summary>
 /// Stores per-model material overrides in models/&lt;id&gt;/materials.json, keyed by
 /// material name. Bound to the model folder, so it follows re-imports, rename and
@@ -112,6 +121,50 @@ public sealed class MaterialStore
         }
         _log?.Invoke("cleared material overrides " + id);
         return new MaterialOverridesConfig();
+    }
+
+    /// <summary>
+    /// Apply copied overrides to this model's materials that share the same
+    /// material id (GLB material name). Other existing overrides are kept;
+    /// ids not present on this model are reported and skipped.
+    /// </summary>
+    public MaterialPasteResult Paste(string id, string json, ISet<string> targetNames)
+    {
+        var incoming = ParseAndNormalize(json);
+        var result = new MaterialPasteResult();
+        lock (_gate)
+        {
+            var current = Get(id);
+            var merged = new Dictionary<string, MaterialOverride>(StringComparer.Ordinal);
+            foreach (var pair in current.Overrides) merged[pair.Key] = pair.Value;
+            foreach (var pair in incoming.Overrides.OrderBy(p => p.Key, StringComparer.Ordinal))
+            {
+                if (targetNames.Contains(pair.Key))
+                {
+                    merged[pair.Key] = pair.Value;
+                    result.Matched.Add(pair.Key);
+                }
+                else
+                {
+                    result.Unmatched.Add(pair.Key);
+                }
+            }
+            var cfg = new MaterialOverridesConfig { Version = 1, Overrides = merged };
+            var path = ModelPath(id);
+            if (merged.Count == 0)
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+            else
+            {
+                AtomicFile.WriteJson(path, cfg);
+            }
+            result.Config = cfg;
+            result.Applied = result.Matched.Count;
+        }
+        _log?.Invoke("pasted material overrides " + id + " applied=" + result.Applied +
+                     " unmatched=" + result.Unmatched.Count);
+        return result;
     }
 
     private static MaterialOverridesConfig ParseAndNormalize(string json)

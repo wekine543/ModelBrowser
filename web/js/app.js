@@ -322,6 +322,64 @@
       });
   }
 
+  // ------------------------------------------- copy / paste material params --
+
+  var MAT_CLIP_KEY = 'mb_mat_clip_v1';
+
+  function readMatClip() {
+    try {
+      var c = JSON.parse(localStorage.getItem(MAT_CLIP_KEY) || 'null');
+      if (c && c.overrides && typeof c.overrides === 'object' && Object.keys(c.overrides).length) return c;
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function writeMatClip(c) {
+    try {
+      if (c) localStorage.setItem(MAT_CLIP_KEY, JSON.stringify(c));
+      else localStorage.removeItem(MAT_CLIP_KEY);
+    } catch (e) { /* ignore */ }
+  }
+
+  function copyMaterialParams(m) {
+    api('/api/models/' + encodeURIComponent(m.id) + '/materials').then(function (cfg) {
+      var ov = (cfg && cfg.overrides) || {};
+      var n = Object.keys(ov).length;
+      if (!n) {
+        toast('「' + (m.name || m.id) + '」没有调整过的材质参数可复制');
+        return;
+      }
+      writeMatClip({ sourceId: m.id, sourceName: m.name || m.id, count: n, overrides: ov, ts: Date.now() });
+      toast('已复制「' + (m.name || m.id) + '」的 ' + n + ' 项材质参数，到另一个模型上点“粘贴”');
+      render();
+    }).catch(function (e) {
+      toast('复制材质参数失败：' + e.message);
+    });
+  }
+
+  function pasteMaterialParams(m) {
+    var clip = readMatClip();
+    if (!clip) { toast('还没有复制的材质参数'); return; }
+    if (clip.sourceId === m.id) { toast('请粘贴到另一个模型'); return; }
+    api('/api/models/' + encodeURIComponent(m.id) + '/materials/paste', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: 1, overrides: clip.overrides })
+    }).then(function (res) {
+      var applied = (res && res.applied) || 0;
+      var unmatched = (res && res.unmatched) ? res.unmatched.length : 0;
+      var name = m.name || m.id;
+      if (applied > 0) {
+        toast('已粘贴 ' + applied + ' 项材质参数到「' + name + '」' +
+          (unmatched ? '，' + unmatched + ' 项因没有相同材质 ID 已跳过' : ''));
+      } else {
+        toast('「' + name + '」没有相同材质 ID，未粘贴任何参数');
+      }
+    }).catch(function (e) {
+      toast('粘贴材质参数失败：' + e.message);
+    });
+  }
+
   // -------------------------------------------------------- duplicate UI --
 
   function maybePromptDuplicate() {
@@ -691,6 +749,8 @@
   var ACTION_ICONS = {
     rename: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M4 20h4l10.5-10.5-4-4L4 16v4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M13.5 6.5l4 4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
     thumb: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M20 4v4.5h-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg>',
+    copy: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><rect x="9" y="9" width="10" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 9V6.5A1.5 1.5 0 0 0 13.5 5h-7A1.5 1.5 0 0 0 5 6.5v7A1.5 1.5 0 0 0 6.5 15H9" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
+    paste: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><rect x="5" y="5" width="14" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="9" y="3.5" width="6" height="3" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 11h6M9 14.5h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
     del: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M4 7h16M9 7V4.8h6V7M6.5 7l.9 12.2h9.2L17.5 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><path d="M10 10.5v5.5M14 10.5v5.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>'
   };
 
@@ -759,11 +819,20 @@
         e.stopPropagation();
         if (act === 'rename') promptRename(m);
         else if (act === 'thumb') regenerateThumbnail(m);
+        else if (act === 'copy') copyMaterialParams(m);
+        else if (act === 'paste') pasteMaterialParams(m);
         else if (act === 'del') promptDelete(m);
       });
       return btn;
     }
+    var clip = readMatClip();
     actions.appendChild(makeAction('rename', '重命名'));
+    actions.appendChild(makeAction('copy', '复制材质参数'));
+    var pasteBtn = makeAction('paste', clip
+      ? (clip.sourceId === m.id ? '请粘贴到其他模型' : '粘贴「' + clip.sourceName + '」的材质参数（' + clip.count + ' 项）')
+      : '粘贴材质参数（尚无已复制的内容）');
+    if (!clip || clip.sourceId === m.id) pasteBtn.disabled = true;
+    actions.appendChild(pasteBtn);
     actions.appendChild(makeAction('thumb', '重新生成缩略图'));
     actions.appendChild(makeAction('del', '删除（送入回收站）', 'del'));
     card.appendChild(actions);

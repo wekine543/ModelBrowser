@@ -17,36 +17,7 @@ public static class GlbInspector
 
     public static GlbStats Inspect(string path)
     {
-        byte[] json;
-        try
-        {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
-                64 * 1024, FileOptions.SequentialScan);
-            if (fs.Length < 20)
-                throw new InvalidDataException("文件太小，不是有效的 GLB");
-            Span<byte> head = stackalloc byte[12];
-            fs.ReadExactly(head);
-            var magic = BinaryPrimitives.ReadUInt32LittleEndian(head);
-            var version = BinaryPrimitives.ReadUInt32LittleEndian(head[4..]);
-            if (magic != GlbMagic)
-                throw new InvalidDataException("文件头不是 glTF 二进制格式（GLB）");
-            if (version != 2)
-                throw new InvalidDataException("只支持 glTF 2.0（GLB v2），当前版本 " + version);
-            Span<byte> chunk = stackalloc byte[8];
-            fs.ReadExactly(chunk);
-            var chunkLen = BinaryPrimitives.ReadUInt32LittleEndian(chunk);
-            var chunkType = BinaryPrimitives.ReadUInt32LittleEndian(chunk[4..]);
-            if (chunkType != ChunkJson)
-                throw new InvalidDataException("GLB 首块不是 JSON 数据");
-            if (chunkLen == 0 || chunkLen > MaxJsonBytes || chunkLen > fs.Length - 20)
-                throw new InvalidDataException("GLB 的 JSON 块长度异常，文件可能已损坏");
-            json = new byte[chunkLen];
-            fs.ReadExactly(json);
-        }
-        catch (EndOfStreamException)
-        {
-            throw new InvalidDataException("文件不完整，读取 GLB 头部失败");
-        }
+        var json = ReadJsonChunk(path);
 
         try
         {
@@ -125,6 +96,68 @@ public static class GlbInspector
         catch (JsonException ex)
         {
             throw new InvalidDataException("GLB 的 JSON 块无法解析：" + ex.Message);
+        }
+    }
+
+    /// <summary>Material names in the GLB, the same ids used for material overrides.</summary>
+    public static List<string> ReadMaterialNames(string path)
+    {
+        var json = ReadJsonChunk(path);
+        var names = new List<string>();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return names;
+            if (!root.TryGetProperty("materials", out var mats) || mats.ValueKind != JsonValueKind.Array)
+                return names;
+            foreach (var m in mats.EnumerateArray())
+            {
+                if (m.ValueKind != JsonValueKind.Object) continue;
+                if (!m.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String)
+                    continue;
+                var s = (nameEl.GetString() ?? "").Trim();
+                if (s.Length > 0) names.Add(s);
+            }
+            return names;
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException("GLB 的 JSON 块无法解析：" + ex.Message);
+        }
+    }
+
+    private static byte[] ReadJsonChunk(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                64 * 1024, FileOptions.SequentialScan);
+            if (fs.Length < 20)
+                throw new InvalidDataException("文件太小，不是有效的 GLB");
+            Span<byte> head = stackalloc byte[12];
+            fs.ReadExactly(head);
+            var magic = BinaryPrimitives.ReadUInt32LittleEndian(head);
+            var version = BinaryPrimitives.ReadUInt32LittleEndian(head[4..]);
+            if (magic != GlbMagic)
+                throw new InvalidDataException("文件头不是 glTF 二进制格式（GLB）");
+            if (version != 2)
+                throw new InvalidDataException("只支持 glTF 2.0（GLB v2），当前版本 " + version);
+            Span<byte> chunk = stackalloc byte[8];
+            fs.ReadExactly(chunk);
+            var chunkLen = BinaryPrimitives.ReadUInt32LittleEndian(chunk);
+            var chunkType = BinaryPrimitives.ReadUInt32LittleEndian(chunk[4..]);
+            if (chunkType != ChunkJson)
+                throw new InvalidDataException("GLB 首块不是 JSON 数据");
+            if (chunkLen == 0 || chunkLen > MaxJsonBytes || chunkLen > fs.Length - 20)
+                throw new InvalidDataException("GLB 的 JSON 块长度异常，文件可能已损坏");
+            var json = new byte[chunkLen];
+            fs.ReadExactly(json);
+            return json;
+        }
+        catch (EndOfStreamException)
+        {
+            throw new InvalidDataException("文件不完整，读取 GLB 头部失败");
         }
     }
 }
