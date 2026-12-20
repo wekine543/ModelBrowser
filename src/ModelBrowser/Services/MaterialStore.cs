@@ -27,6 +27,14 @@ public sealed class MaterialOverride
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? Mid { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Group { get; set; }
+}
+
+public static class MaterialGroups
+{
+    public static readonly string[] All = { "头发", "皮肤", "衣服", "五官", "其他" };
 }
 
 public sealed class MaterialOverridesConfig
@@ -164,8 +172,18 @@ public sealed class MaterialStore
                 error = "材质「" + name + "」" + fieldError;
                 return false;
             }
+            var grp = (v.Group ?? "").Trim();
+            if (grp.Length > 0)
+            {
+                if (Array.IndexOf(MaterialGroups.All, grp) < 0)
+                {
+                    error = "材质「" + name + "」的分组无效（可选：" + string.Join(" / ", MaterialGroups.All) + "）";
+                    return false;
+                }
+                o.Group = grp;
+            }
             if (o.Opacity == null && o.Roughness == null && o.Metalness == null && o.Reflect == null &&
-                o.Tip == null && o.Root == null && o.Mid == null)
+                o.Tip == null && o.Root == null && o.Mid == null && o.Group == null)
                 continue;
             result[name] = o;
         }

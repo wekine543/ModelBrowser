@@ -4,7 +4,7 @@ namespace ModelBrowser;
 
 internal static class Program
 {
-    public const string AppVersion = "0.4.14";
+    public const string AppVersion = "0.4.15";
 
     [STAThread]
     private static void Main(string[] args)

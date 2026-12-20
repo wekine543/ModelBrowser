@@ -15,6 +15,7 @@ import json
 import math
 import os
 import random
+import re
 import struct
 import time
 import zlib
@@ -415,6 +416,34 @@ def _vec4(vec, key, default):
     while len(v) < 4:
         v.append(1.0)
     return [max(0.0, min(1.0, float(c))) for c in v[:4]]
+
+
+MATERIAL_GROUPS = ('头发', '皮肤', '衣服', '五官', '其他')
+
+
+def material_group_hint(name, shader='', hair=False):
+    """Best-effort UI group written into glTF material extras.group."""
+    if hair:
+        return '头发'
+    sh = str(shader or '')
+    if 'HairOpt' in sh or 'MainSeparateAlphaLayerScalp' in sh:
+        return '头发'
+    raw = str(name or '')
+    n = re.sub(r'^m\d+_', '', raw, flags=re.I).lower()
+    if re.match(r'^hair', raw, flags=re.I) or re.search(r'(hair|scalp|bangs|ponytail|braid|wig)', n):
+        return '头发'
+    if re.search(r'(fabric|cloth|gown|skirt|dress|panty|pantie|lingerie|underwear|sock|stocking|sneaker|shoe|boot|glove|shirt|pants|shorts|jacket|coat|sweater|hoodie|belt|collar|sleeve|halter|strap|trim|outfit|uniform|costume|bikini|swimsuit|legging|tights|chest|waist|legs_\d|exoflex)', n):
+        return '衣服'
+    if re.search(r'(pupil|iris|sclera|cornea|eyereflection|lacrimal|eyelash|eyebrow|brow|tear|nostril|lips|gums|teeth|tooth|tongue|innermouth|mouth|toenail|fingernail|nail|eye|shadow_side|shadow_top|reflect)', n):
+        return '五官'
+    base = re.sub(r'[-_ ]?\d+$', '', n)
+    skin_names = {'legs', 'face', 'hands', 'hand', 'shoulders', 'shoulder', 'neck', 'hips', 'hip',
+                  'torso', 'nipples', 'forearms', 'forearm', 'feet', 'foot', 'head', 'ears', 'ear',
+                  'arms', 'arm', 'thighs', 'belly'}
+    if re.match(r'^(legs|face|hands|shoulders|neck|hips|torso|nipples|forearms|feet|head|ears)-1$', n) or \
+            base in skin_names or re.search(r'(^|[_\-])(skin|body)([_\-]|$)', n):
+        return '皮肤'
+    return '其他'
 
 
 def plan_material(m, store=None, hair_tint=None):
@@ -1260,7 +1289,7 @@ class GlbBuilder:
         self._image_keys[key] = ti
         return ti
 
-    def material(self, name, plan, color_tex_idx, normal_tex_idx):
+    def material(self, name, plan, color_tex_idx, normal_tex_idx, group=None):
         metallic = float(plan.get('metallic', 0.0))
         spec = plan.get('specular')
         spec_key = None
@@ -1268,7 +1297,7 @@ class GlbBuilder:
             spec_key = (round(spec['factor'], 4), tuple(round(c, 4) for c in spec['color']))
         key = (name, plan['alpha_mode'], round(plan['cutoff'], 3), tuple(round(c, 4) for c in plan['color']),
                round(plan['roughness'], 3), round(metallic, 3), spec_key, plan['double_sided'],
-               color_tex_idx, normal_tex_idx)
+               color_tex_idx, normal_tex_idx, group)
         if key in self._mat_keys:
             return self._mat_keys[key]
         pbr = dict(baseColorFactor=[round(c, 5) for c in plan['color']],
@@ -1276,6 +1305,8 @@ class GlbBuilder:
         if color_tex_idx is not None:
             pbr['baseColorTexture'] = dict(index=color_tex_idx)
         mat = dict(name=name[:64], pbrMetallicRoughness=pbr, doubleSided=bool(plan['double_sided']))
+        if group:
+            mat['extras'] = {'group': group}
         if plan['alpha_mode'] != 'OPAQUE':
             mat['alphaMode'] = plan['alpha_mode']
             if plan['alpha_mode'] == 'MASK':
@@ -1396,7 +1427,8 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
                 emitted_jobs.add(jk)
                 tick('GLB 贴图')
         gname = 'm%02d_%s' % (mi, base.safe_name(m['name'], 'mat'))
-        gm = gb.material(gname, plan, ct, ntex)
+        grp = material_group_hint(m.get('name', ''), m.get('shader', ''))
+        gm = gb.material(gname, plan, ct, ntex, group=grp)
         mat_idx_cache[mi] = gm
         return gm
 
@@ -1529,7 +1561,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         plan = dict(alpha_mode='OPAQUE', cutoff=0.0, color=[1.0, 1.0, 1.0, 1.0],
                     double_sided=True, roughness=0.52)
         gname = 'hair%02d_%s' % (hi, base.safe_name(mt['name'], 'hair'))
-        gi = gb.material(gname, plan, None, None)
+        gi = gb.material(gname, plan, None, None, group='头发')
         nvert = len(pos) // 3
         mn = [min(pos[0::3]), min(pos[1::3]), min(pos[2::3])]
         mx = [max(pos[0::3]), max(pos[1::3]), max(pos[2::3])]

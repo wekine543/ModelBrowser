@@ -471,11 +471,42 @@
   var matBase = {};
   var matPanelEntries = null;
   var hairMorphMeshes = {};
+  var pendingOpenName = null;
+  var MAT_GROUPS = ['头发', '皮肤', '衣服', '五官', '其他'];
   var matSaveTimer = 0;
   var matSaveSeq = 0;
 
   function matOverrideOf(name) {
     return (matOvr.overrides && matOvr.overrides[name]) || null;
+  }
+  function groupFromFlat(flat) {
+    var out = {};
+    if (flat && typeof flat.overrides === 'object') {
+      Object.keys(flat.overrides).forEach(function (k) { out[k] = flat.overrides[k]; });
+    }
+    return out;
+  }
+  function effectiveGroupOf(mat, name) {
+    var ov = matOverrideOf(name);
+    if (ov && typeof ov.group === 'string' && MAT_GROUPS.indexOf(ov.group) >= 0) return ov.group;
+    var ud = mat && mat.userData;
+    if (ud && typeof ud.group === 'string' && MAT_GROUPS.indexOf(ud.group) >= 0) return ud.group;
+    return materialGroupName(name);
+  }
+  // Smart material groups for the viewer panel. Skin holds only skin-coloured
+  // body materials; face details (eyes, lips, teeth, nails...) go to 五官 so
+  // they can be tuned separately.
+  function materialGroupName(name) {
+    var raw = String(name || '');
+    var n = raw.toLowerCase().replace(/^m\d+_/, '');
+    if (/^hair/i.test(raw) || /(hair|scalp|bangs|ponytail|braid|wig)/.test(n)) return '头发';
+    if (/(fabric|cloth|gown|skirt|dress|panty|pantie|lingerie|underwear|sock|stocking|sneaker|shoe|boot|glove|shirt|pants|shorts|jacket|coat|sweater|hoodie|belt|collar|sleeve|halter|strap|trim|outfit|uniform|costume|bikini|swimsuit|legging|tights|chest|waist|legs_\d|exoflex)/.test(n)) return '衣服';
+    if (/(pupil|iris|sclera|cornea|eyereflection|lacrimal|eyelash|eyebrow|brow|tear|nostril|lips|gums|teeth|tooth|tongue|innermouth|mouth|toenail|fingernail|nail|eye|shadow_side|shadow_top|reflect)/.test(n)) return '五官';
+    var base = n.replace(/[-_ ]?\d+$/, '').replace(/-1$/, '');
+    var skinNames = { legs: 1, face: 1, hands: 1, hand: 1, shoulders: 1, shoulder: 1, neck: 1, hips: 1, hip: 1, torso: 1, nipples: 1, forearms: 1, forearm: 1, feet: 1, foot: 1, head: 1, ears: 1, ear: 1, arms: 1, arm: 1, thighs: 1, belly: 1 };
+    if (/^(legs|face|hands|shoulders|neck|hips|torso|nipples|forearms|feet|head|ears)-1$/.test(n) ||
+        skinNames[base] || /(^|[_\-])(skin|body)([_\-]|$)/.test(n)) return '皮肤';
+    return '其他';
   }
   function captureMaterialBase(root) {
     root.traverse(function (o) {
@@ -611,6 +642,7 @@
       }
     });
     entries.sort(function (a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; });
+    entries.forEach(function (e) { e.group = effectiveGroupOf(e.mat, e.name); });
 
     function refreshCount() {
       var hid = 0;
@@ -729,6 +761,35 @@
         ctl[key] = { rg: rg, val: val, min: min, max: max };
         return r;
       }
+      var grpRow = document.createElement('div');
+      grpRow.className = 'mp-ed-row';
+      var grpLab = document.createElement('span');
+      grpLab.textContent = '分组';
+      var grpSel = document.createElement('select');
+      grpSel.title = '手动指定该材质所属分组（保存到本模型配置）';
+      MAT_GROUPS.forEach(function (g) {
+        var op = document.createElement('option');
+        op.value = g;
+        op.textContent = g;
+        grpSel.appendChild(op);
+      });
+      grpSel.value = e.group;
+      var grpBlank = document.createElement('b');
+      grpRow.appendChild(grpLab); grpRow.appendChild(grpSel); grpRow.appendChild(grpBlank);
+      ed.appendChild(grpRow);
+      grpSel.addEventListener('change', function () {
+        var g = grpSel.value;
+        if (MAT_GROUPS.indexOf(g) < 0) return;
+        if (!matOvr.overrides || typeof matOvr.overrides !== 'object') matOvr.overrides = {};
+        var ov = {};
+        var old = matOverrideOf(e.name);
+        if (old) Object.keys(old).forEach(function (kk) { ov[kk] = old[kk]; });
+        ov.group = g;
+        matOvr.overrides[e.name] = ov;
+        scheduleMatSave();
+        pendingOpenName = e.name;
+        buildMaterialPanel(root, matKey);
+      });
       addEdRow('不透明度', 'opacity', 0, 1, 0.01);
       addEdRow('粗糙度', 'roughness', 0, 1, 0.01);
       addEdRow('金属度', 'metalness', 0, 1, 0.01);
@@ -790,6 +851,7 @@
         syncEditor(e);
         setMatEdStatus(e, '已恢复默认', 'ok');
         scheduleMatSave();
+        refreshAllGroups();
       });
       ['opacity', 'roughness', 'metalness', 'reflect', 'root', 'mid', 'tip'].forEach(function (k) {
         if (!ctl[k]) return;
@@ -805,13 +867,210 @@
           c.val.textContent = edFmt(k, v);
           e._mod.hidden = !matOverrideOf(e.name);
           scheduleMatSave();
+          refreshAllGroups();
         });
       });
 
       e._cb = cb; e._row = row; e._ed = ed; e._ctl = ctl; e._status = status;
       e._mod = mod; e._item = item;
       syncEditor(e);
-      list.appendChild(item);
+    });
+
+    // ---- smart groups + group-wide parameter editing ----------------------
+    var GROUP_ORDER = MAT_GROUPS;
+    var groupEls = [];
+    var groupEditors = {};
+    function effectiveKey(e, k) {
+      var ov = matOverrideOf(e.name);
+      var b = baseOf(e);
+      if (k === 'opacity') return ov && typeof ov.opacity === 'number' ? ov.opacity : b.opacity;
+      if (k === 'roughness') return ov && typeof ov.roughness === 'number' ? ov.roughness : b.roughness;
+      if (k === 'metalness') return ov && typeof ov.metalness === 'number' ? ov.metalness : b.metalness;
+      if (k === 'reflect') return ov && typeof ov.reflect === 'number' ? ov.reflect : 1;
+      return ov && typeof ov[k] === 'number' ? ov[k] : 0;
+    }
+    function applyEntryOverrides(e) {
+      applyOverrideToMat(e.mat);
+      applyHairMorphFor(e.name);
+      syncEditor(e);
+      if (e._mod) e._mod.hidden = !matOverrideOf(e.name);
+    }
+    function setOverrideKey(e, k, v) {
+      if (!matOvr.overrides || typeof matOvr.overrides !== 'object') matOvr.overrides = {};
+      var ov = {};
+      var old = matOverrideOf(e.name);
+      if (old) Object.keys(old).forEach(function (kk) { ov[kk] = old[kk]; });
+      if (k === 'reflect') {
+        if (Math.abs(v - 1) <= 0.0051) delete ov.reflect;
+        else ov.reflect = Math.round(v * 1000) / 1000;
+      } else if (k === 'root' || k === 'mid' || k === 'tip') {
+        if (Math.abs(v) <= 0.0051) delete ov[k];
+        else ov[k] = Math.round(v * 1000) / 1000;
+      } else {
+        ov[k] = Math.round(v * 1000) / 1000;
+      }
+      if (Object.keys(ov).length) matOvr.overrides[e.name] = ov;
+      else delete matOvr.overrides[e.name];
+      applyEntryOverrides(e);
+    }
+    function clearEntryOverrides(e) {
+      if (matOvr.overrides) delete matOvr.overrides[e.name];
+      applyEntryOverrides(e);
+    }
+    function buildGroupEditor(gname, members) {
+      var ed = document.createElement('div');
+      ed.className = 'mp-ged';
+      ed.hidden = true;
+      var hasHair = members.some(function (e) { return !!hairMorphMeshes[e.name]; });
+      var defs = [
+        ['opacity', '不透明度', 0, 1, 0.01],
+        ['roughness', '粗糙度', 0, 1, 0.01],
+        ['metalness', '金属度', 0, 1, 0.01],
+        ['reflect', '反光强度', 0, 4, 0.05]
+      ];
+      if (hasHair) {
+        defs.push(['root', '发根', -1, 1, 0.05]);
+        defs.push(['mid', '发中', -1, 1, 0.05]);
+        defs.push(['tip', '发尾', -1, 1, 0.05]);
+      }
+      var ctl = {};
+      defs.forEach(function (d) {
+        var r = document.createElement('div');
+        r.className = 'mp-ed-row';
+        var lb = document.createElement('span');
+        lb.textContent = d[1];
+        var rg = document.createElement('input');
+        rg.type = 'range'; rg.min = String(d[2]); rg.max = String(d[3]); rg.step = String(d[4]);
+        var val = document.createElement('b');
+        r.appendChild(lb); r.appendChild(rg); r.appendChild(val);
+        ed.appendChild(r);
+        ctl[d[0]] = { rg: rg, val: val, min: d[2], max: d[3] };
+        rg.addEventListener('input', function () {
+          var v = parseFloat(rg.value);
+          val.textContent = edFmt(d[0], v);
+          members.forEach(function (e) { setOverrideKey(e, d[0], v); });
+          scheduleMatSave();
+          refreshOtherGroups(gname);
+        });
+      });
+      var note = document.createElement('div');
+      note.className = 'mp-ged-note';
+      note.textContent = '拖动将一次性修改本组全部材质' + (hasHair ? '（头发：正值收拢 / 负值扩散）' : '');
+      ed.appendChild(note);
+      var foot = document.createElement('div');
+      foot.className = 'mp-ed-foot';
+      var rstBtn = document.createElement('button');
+      rstBtn.type = 'button';
+      rstBtn.textContent = '重置本组';
+      rstBtn.title = '清除本组所有材质的外观调整';
+      var status = document.createElement('span');
+      foot.appendChild(rstBtn); foot.appendChild(status);
+      ed.appendChild(foot);
+      rstBtn.addEventListener('click', function () {
+        members.forEach(clearEntryOverrides);
+        scheduleMatSave();
+        sync();
+        status.className = 'ok';
+        status.textContent = '已重置本组';
+      });
+      function sync() {
+        defs.forEach(function (d) {
+          var k = d[0], c = ctl[k];
+          var sum = 0, lo = Infinity, hi = -Infinity;
+          members.forEach(function (e) {
+            var v = effectiveKey(e, k);
+            sum += v; if (v < lo) lo = v; if (v > hi) hi = v;
+          });
+          var avg = members.length ? sum / members.length : 0;
+          c.rg.value = String(clamp(avg, c.min, c.max));
+          c.val.textContent = edFmt(k, clamp(avg, c.min, c.max));
+          c.val.title = (hi - lo) > 0.006 ? '组内当前数值不同，拖动后会统一设置' : '';
+        });
+        var dirty = members.some(function (e) { return !!matOverrideOf(e.name); });
+        if (!status.textContent || status.textContent === '已重置本组') {
+          status.className = '';
+          status.textContent = dirty ? '含已调整材质' : '';
+        }
+      }
+      return { el: ed, sync: sync };
+    }
+    function refreshOtherGroups(except) {
+      Object.keys(groupEditors).forEach(function (g) {
+        if (g !== except) groupEditors[g].sync();
+      });
+    }
+    function refreshAllGroups() {
+      Object.keys(groupEditors).forEach(function (g) { groupEditors[g].sync(); });
+    }
+    var byGroup = {};
+    entries.forEach(function (e) {
+      if (!byGroup[e.group]) byGroup[e.group] = [];
+      byGroup[e.group].push(e);
+    });
+    var groupNames = Object.keys(byGroup).sort(function (a, b) {
+      var ia = GROUP_ORDER.indexOf(a), ib = GROUP_ORDER.indexOf(b);
+      if (ia < 0) ia = 99; if (ib < 0) ib = 99;
+      return ia - ib;
+    });
+    groupNames.forEach(function (gname) {
+      var members = byGroup[gname];
+      var sel = document.createElement('div');
+      sel.className = 'mp-group';
+      var head = document.createElement('div');
+      head.className = 'mp-ghead';
+      var arrow = document.createElement('span');
+      arrow.className = 'mp-garrow';
+      arrow.textContent = '▾';
+      var nm = document.createElement('span');
+      nm.className = 'mp-gname';
+      nm.textContent = gname;
+      var cnt = document.createElement('span');
+      cnt.className = 'mp-gcnt';
+      cnt.textContent = members.length + ' 项';
+      var gadj = document.createElement('button');
+      gadj.type = 'button';
+      gadj.className = 'mp-gadj';
+      gadj.textContent = '组调';
+      gadj.title = '批量修改本组全部材质的参数';
+      head.appendChild(arrow); head.appendChild(nm); head.appendChild(cnt); head.appendChild(gadj);
+      var ged = buildGroupEditor(gname, members);
+      groupEditors[gname] = ged;
+      var body = document.createElement('div');
+      body.className = 'mp-gbody';
+      members.forEach(function (e) {
+        body.appendChild(e._item);
+        e._groupEl = sel;
+        e._groupArrow = arrow;
+        e._groupBody = body;
+      });
+      head.addEventListener('click', function (ev) {
+        if (ev.target === gadj) return;
+        var collapsed = sel.classList.toggle('collapsed');
+        arrow.textContent = collapsed ? '▸' : '▾';
+      });
+      gadj.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        var open = ged.el.hidden;
+        Object.keys(groupEditors).forEach(function (g) {
+          if (g === gname) return;
+          groupEditors[g].el.hidden = true;
+          var otherEl = groupEditors[g].el.previousElementSibling;
+        });
+        groupEls.forEach(function (ge) {
+          if (ge.gname !== gname) ge.head.classList.remove('open');
+        });
+        ged.el.hidden = !open;
+        head.classList.toggle('open', open);
+        if (open) {
+          ged.sync();
+          try { ged.el.scrollIntoView({ block: 'nearest' }); } catch (err) { /* ignore */ }
+        }
+      });
+      sel.appendChild(head);
+      sel.appendChild(ged.el);
+      sel.appendChild(body);
+      list.appendChild(sel);
+      groupEls.push({ gname: gname, el: sel, head: head, arrow: arrow, editor: ged, members: members });
     });
     matPanelEntries = entries;
     if ($('mpResetMats')) {
@@ -822,6 +1081,7 @@
           syncEditor(e);
           if (e._ed && !e._ed.hidden) setMatEdStatus(e, '已恢复默认', 'ok');
         });
+        refreshAllGroups();
         scheduleMatSave();
         showToast('已重置本模型全部材质的反光 / 透明度调整');
       });
@@ -988,15 +1248,29 @@
     $('mpSearch').value = '';
     $('mpSearch').oninput = function () {
       var q = $('mpSearch').value.trim().toLowerCase();
+      var shown = {};
       entries.forEach(function (e) {
         var hit = !q || e.short.toLowerCase().indexOf(q) >= 0 || e.name.toLowerCase().indexOf(q) >= 0;
         e._item.style.display = hit ? '' : 'none';
+        if (hit && e.group) shown[e.group] = true;
+      });
+      groupEls.forEach(function (ge) {
+        if (q) {
+          ge.el.style.display = shown[ge.gname] ? '' : 'none';
+          if (shown[ge.gname]) {
+            ge.el.classList.remove('collapsed');
+            ge.arrow.textContent = '▾';
+          }
+        } else {
+          ge.el.style.display = '';
+        }
       });
     };
     refreshCount();
     renderStateBar();
     matPanelApi = {
       sync: function () { entries.forEach(syncEditor); },
+      rebuild: function () { buildMaterialPanel(root, matKey); },
       openMaterial: function (mat) {
         for (var i = 0; i < entries.length; i++) {
           if (entries[i].mat !== mat) continue;
@@ -1009,6 +1283,11 @@
           }
           var q = $('mpSearch');
           if (q && q.value.trim()) { q.value = ''; q.oninput(); }
+          var ge = entries[i]._groupEl;
+          if (ge && ge.classList.contains('collapsed')) {
+            ge.classList.remove('collapsed');
+            if (entries[i]._groupArrow) entries[i]._groupArrow.textContent = '▾';
+          }
           entries[i]._openEditor();
           return entries[i].short;
         }
@@ -1030,6 +1309,20 @@
         return '';
       }
     };
+    if (pendingOpenName) {
+      var pn = pendingOpenName;
+      pendingOpenName = null;
+      for (var pi = 0; pi < entries.length; pi++) {
+        if (entries[pi].name === pn) {
+          if (entries[pi]._groupEl && entries[pi]._groupEl.classList.contains('collapsed')) {
+            entries[pi]._groupEl.classList.remove('collapsed');
+            if (entries[pi]._groupArrow) entries[pi]._groupArrow.textContent = '▾';
+          }
+          entries[pi]._openEditor();
+          break;
+        }
+      }
+    }
   }
 
   // ---- camera / model -----------------------------------------------------
@@ -1298,7 +1591,8 @@
         matOvr = { version: 1, overrides: res.overrides };
       }
       applyAllOverrides(model);
-      if (matPanelApi && matPanelApi.sync) matPanelApi.sync();
+      if (matPanelApi && matPanelApi.rebuild) matPanelApi.rebuild();
+      else if (matPanelApi && matPanelApi.sync) matPanelApi.sync();
     }).catch(function () { /* keep converted defaults */ });
   }
   loadModel();

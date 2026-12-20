@@ -166,6 +166,12 @@
   .mp-ed-row span { flex: 0 0 44px; font-size: 10.8px; color: #aab6c8; }
   .mp-ed-row input[type=range] { flex: 1 1 auto; min-width: 0; height: 12px; margin: 0; accent-color: #6fa0f5; cursor: pointer; }
   .mp-ed-row b { flex: 0 0 34px; text-align: right; font-weight: 400; font-size: 10.2px; color: #8d99ad; font-variant-numeric: tabular-nums; }
+  .mp-ed-row select {
+    flex: 1 1 auto; min-width: 0; height: 19px; padding: 0 4px; border-radius: 4px;
+    background: rgba(255, 255, 255, .07); border: 1px solid rgba(140, 165, 205, .28);
+    color: #dfe6f2; font-size: 11px; outline: none; cursor: pointer;
+  }
+  .mp-ed-row select:focus { border-color: #5b8fe8; }
   .mp-ed-foot { display: flex; align-items: center; gap: 6px; margin-top: 1px; }
   .mp-ed-foot button {
     border: 0; border-radius: 5px; background: rgba(255, 255, 255, .09);
@@ -175,6 +181,30 @@
   .mp-ed-foot span { margin-left: auto; font-size: 10.2px; color: #8d99ad; }
   .mp-ed-foot span.ok { color: #7fdcae; }
   .mp-ed-foot span.err { color: #f39898; }
+  .mp-group { display: flex; flex-direction: column; margin-top: 3px; }
+  .mp-ghead {
+    display: flex; align-items: center; gap: 5px; padding: 4px 5px; border-radius: 5px;
+    background: rgba(255, 255, 255, .045); cursor: pointer;
+  }
+  .mp-ghead:hover { background: rgba(120, 150, 210, .16); }
+  .mp-garrow { flex: 0 0 12px; color: #8d99ad; font-size: 10px; text-align: center; }
+  .mp-gname { flex: 1 1 auto; font-size: 11.8px; font-weight: 600; color: #cbd6e8; letter-spacing: .2px; }
+  .mp-gcnt { flex: 0 0 auto; font-size: 10.5px; color: #8d99ad; }
+  .mp-gadj {
+    flex: 0 0 auto; border: 0; border-radius: 4px; padding: 1px 5px; cursor: pointer;
+    background: rgba(255, 255, 255, .07); color: #a9b6cb; font-size: 10.5px; line-height: 15px;
+  }
+  .mp-gadj:hover { background: rgba(120, 150, 210, .3); color: #e8ecf2; }
+  .mp-ghead.open .mp-gadj { background: rgba(63, 120, 230, .4); color: #fff; }
+  .mp-group.collapsed .mp-gbody { display: none; }
+  .mp-gbody { display: flex; flex-direction: column; gap: 1px; }
+  .mp-ged {
+    margin: 4px 4px 6px 4px; padding: 6px 8px; border-radius: 6px;
+    background: rgba(70, 120, 230, .10); border: 1px solid rgba(110, 160, 250, .26);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .mp-ged[hidden] { display: none; }
+  .mp-ged-note { font-size: 10px; color: #8d99ad; line-height: 1.3; }
   .mp-foot { display: flex; align-items: center; gap: 6px; padding-top: 2px; }
   .mp-foot button {
     border: 0; border-radius: 6px; background: rgba(255, 255, 255, .09);
