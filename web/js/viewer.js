@@ -218,13 +218,14 @@
         if (!o.isMesh) return;
         var ms = Array.isArray(o.material) ? o.material : [o.material];
         ms.forEach(function (m) {
-          if (m && 'envMapIntensity' in m) {
-            m.envMapIntensity = envIntensity *
-              ((m.userData && m.userData.__mbReflect) || 1) *
-              ((m.userData && m.userData.__mbReflectComp) || 1);
-          }
+          if (m && 'envMapIntensity' in m)
+            m.envMapIntensity = envIntensity * ((m.userData && m.userData.__mbReflect) || 1);
         });
       });
+      for (var oi = 0; oi < reflectOverlays.length; oi++) {
+        var ou = reflectOverlays[oi];
+        if (ou.ovMat) ou.ovMat.envMapIntensity = envIntensity * ou.reflect * ou.factor;
+      }
     }
   }
 
@@ -472,6 +473,8 @@
   // name and stored in models/<id>/materials.json by the local server.
   var matOvr = { version: 1, overrides: {} };
   var matBase = {};
+  var matUsers = {};          // material name -> [{mesh, mat}] (real meshes only)
+  var reflectOverlays = [];   // additive reflection shells for translucent materials
   var matPanelEntries = null;
   var hairMorphMeshes = {};
   var pendingOpenName = null;
@@ -513,28 +516,107 @@
     return '其他';
   }
   function captureMaterialBase(root) {
+    matBase = {};
+    matUsers = {};
+    reflectOverlays = [];
     root.traverse(function (o) {
       if (!o.isMesh || !o.material) return;
+      if (o.userData && o.userData.__mbOverlay) return;
       var mats = Array.isArray(o.material) ? o.material : [o.material];
       mats.forEach(function (m) {
-        if (!m || !m.name || matBase[m.name]) return;
-        matBase[m.name] = {
-          transparent: !!m.transparent,
-          opacity: typeof m.opacity === 'number' ? m.opacity : 1,
-          depthWrite: m.depthWrite !== false,
-          roughness: typeof m.roughness === 'number' ? m.roughness : 1,
-          metalness: typeof m.metalness === 'number' ? m.metalness : 0,
-          specularIntensity: typeof m.specularIntensity === 'number' ? m.specularIntensity : 1
-        };
+        if (!m || !m.name) return;
+        if (!matBase[m.name]) {
+          matBase[m.name] = {
+            transparent: !!m.transparent,
+            opacity: typeof m.opacity === 'number' ? m.opacity : 1,
+            depthWrite: m.depthWrite !== false,
+            roughness: typeof m.roughness === 'number' ? m.roughness : 1,
+            metalness: typeof m.metalness === 'number' ? m.metalness : 0,
+            specularIntensity: typeof m.specularIntensity === 'number' ? m.specularIntensity : 1
+          };
+        }
+        if (Array.isArray(o.material)) return;  // multi-material meshes keep their own look
+        (matUsers[m.name] = matUsers[m.name] || []).push({ mesh: o, mat: m });
       });
     });
   }
+
+  // Alpha blending multiplies the whole shaded result by opacity, so a
+  // translucent material cannot keep bright reflections (plastic raincoat,
+  // eye glass shells) no matter how much its highlight intensity is boosted:
+  // tone mapping clips highlights before alpha is applied. Render those
+  // reflections on an additive shell instead: the base material stays
+  // translucent while a black-diffuse physical clone adds the missing
+  // (1 - opacity) share of the reflection at full brightness.
+  function overlayFactorFor(opacity) {
+    if (opacity <= 0.001) return 0;
+    return Math.max(0, 1 - opacity) * Math.min(1, opacity / 0.03);
+  }
+  function ensureReflectOverlay(u) {
+    if (u.ovMesh) return;
+    var src = u.mat;
+    var om = new THREE.MeshPhysicalMaterial();
+    om.color.setHex(0x000000);     // no diffuse: only specular / environment reflection
+    om.metalness = 0;
+    om.roughness = src.roughness;
+    if (src.normalMap) {
+      om.normalMap = src.normalMap;
+      om.normalMapType = src.normalMapType;
+      if (src.normalScale) om.normalScale.copy(src.normalScale);
+    }
+    om.side = src.side;
+    om.transparent = true;
+    om.depthWrite = false;
+    om.blending = THREE.AdditiveBlending;
+    om.toneMapped = src.toneMapped !== false;
+    if (src.specularColor && om.specularColor) om.specularColor.copy(src.specularColor);
+    om.visible = false;
+    var mesh = new THREE.Mesh(u.mesh.geometry, om);
+    mesh.name = (src.name || '') + '__refl';
+    mesh.userData.__mbOverlay = true;
+    mesh.raycast = function () {};
+    mesh.matrixAutoUpdate = false;
+    mesh.frustumCulled = u.mesh.frustumCulled;
+    mesh.renderOrder = 1;
+    u.mesh.add(mesh);
+    u.ovMesh = mesh;
+    u.ovMat = om;
+    u.factor = 0;
+    u.reflect = 1;
+    reflectOverlays.push(u);
+  }
+  function syncReflectOverlay(u, m, base, reflect, opacity, opOvr) {
+    var factor = 0;
+    if (opOvr !== null && !/^hair/i.test(m.name || '')) factor = overlayFactorFor(opacity);
+    u.reflect = reflect;
+    u.factor = factor;
+    if (factor > 0.0001) {
+      ensureReflectOverlay(u);
+      var om = u.ovMat;
+      om.roughness = m.roughness;
+      om.envMapIntensity = envIntensity * reflect * factor;
+      om.specularIntensity = (base.specularIntensity || 1) * reflect * factor;
+      om.visible = true;
+    } else if (u.ovMesh) {
+      u.ovMat.visible = false;
+      u.ovMesh.visible = false;
+    }
+  }
+  function syncOverlayVisibility() {
+    for (var i = 0; i < reflectOverlays.length; i++) {
+      var u = reflectOverlays[i];
+      if (!u.ovMesh) continue;
+      u.ovMesh.visible = u.factor > 0.0001 && u.mat.visible !== false;
+    }
+  }
   function applyOverrideToMat(m) {
     if (!m || !m.name) return;
+    if (m.userData && m.userData.__mbOverlay) return;
     var base = matBase[m.name];
     if (!base) return;
     var ov = matOverrideOf(m.name);
-    var opacity = ov && typeof ov.opacity === 'number' ? clamp(ov.opacity, 0, 1) : base.opacity;
+    var opOvr = ov && typeof ov.opacity === 'number' ? clamp(ov.opacity, 0, 1) : null;
+    var opacity = opOvr !== null ? opOvr : base.opacity;
     var transparent = base.transparent || opacity < 0.999;
     m.opacity = opacity;
     if (!!m.transparent !== transparent) { m.transparent = transparent; m.needsUpdate = true; }
@@ -542,20 +624,12 @@
     m.roughness = ov && typeof ov.roughness === 'number' ? clamp(ov.roughness, 0, 1) : base.roughness;
     m.metalness = ov && typeof ov.metalness === 'number' ? clamp(ov.metalness, 0, 1) : base.metalness;
     var reflect = ov && typeof ov.reflect === 'number' ? clamp(ov.reflect, 0, 4) : 1;
-    // Alpha blending multiplies the whole shaded colour by opacity, which
-    // would also dim reflections on translucent materials (plastic raincoat
-    // etc). Compensate only for the change from the model's own opacity so
-    // reflection strength stays independent of the opacity slider while the
-    // material's base look remains untouched.
-    var baseOpacity = clamp(base.opacity, 0, 1);
-    var comp = 1;
-    if (opacity <= 0.001) comp = 20;
-    else if (baseOpacity > 0.001) comp = Math.max(0.2, Math.min(20, baseOpacity / opacity));
     if (!m.userData) m.userData = {};
     m.userData.__mbReflect = reflect;
-    m.userData.__mbReflectComp = comp;
-    if ('envMapIntensity' in m) m.envMapIntensity = envIntensity * reflect * comp;
-    if ('specularIntensity' in m) m.specularIntensity = base.specularIntensity * reflect * comp;
+    if ('envMapIntensity' in m) m.envMapIntensity = envIntensity * reflect;
+    if ('specularIntensity' in m) m.specularIntensity = base.specularIntensity * reflect;
+    var users = matUsers[m.name];
+    if (users) users.forEach(function (u) { syncReflectOverlay(u, m, base, reflect, opacity, opOvr); });
   }
   function captureHairMorph(root) {
     hairMorphMeshes = {};
@@ -639,6 +713,7 @@
     var entries = [], byMat = {};
     root.traverse(function (o) {
       if (!o.isMesh || !o.geometry) return;
+      if (o.userData && o.userData.__mbOverlay) return;
       var g = o.geometry, pos = g.attributes.position;
       var tri = ((g.index ? g.index.count : (pos ? pos.count : 0)) / 3) | 0;
       var mats = Array.isArray(o.material) ? o.material : [o.material];
@@ -1399,6 +1474,7 @@
     for (var i = 0; i < hits.length; i++) {
       var o = hits[i].object;
       if (!o.isMesh || !o.material) continue;
+      if (o.userData && o.userData.__mbOverlay) continue;
       var mats = Array.isArray(o.material) ? o.material : [o.material];
       var mat = null;
       if (Array.isArray(o.material) && hits[i].face && typeof hits[i].face.materialIndex === 'number') {
@@ -1656,6 +1732,7 @@
       requestAnimationFrame(tick);
       if (!modelLoaded || !lightingReady) return;
       controls.update();
+      syncOverlayVisibility();
       renderer.render(scene, camera);
       frames++;
       if (frames === 3) window.__MB_VIEWER_READY = true;
@@ -1669,6 +1746,7 @@
     lastTickMs = nowMs;
     applyKeyboardView(dt);
     controls.update();
+    syncOverlayVisibility();
     renderer.render(scene, camera);
     frames++;
     if (frames === 3) window.__MB_VIEWER_READY = true;
