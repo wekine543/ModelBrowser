@@ -947,7 +947,7 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     ntris = 0
     tau = 2.0 * math.pi
     if bary_guides:
-        work = [(True, g[0], g[1], 0.0) for g in bary_guides]
+        work = [(True, g[0], g[1], 0.0, 0.0) for g in bary_guides]
     else:
         work = []
         for s in range(S):
@@ -976,10 +976,9 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
             strand_spread = spread
             if trimmed_len > 0:
                 strand_spread = min(spread, max(0.0015, trimmed_len * 0.12))
-            work.append((False, pts, cols, strand_spread))
+            work.append((False, pts, cols, strand_spread, root_rad))
     for s in range(len(work)):
-        presampled, pts, cols, strand_spread = work[s]
-        root_rad = 0.0
+        presampled, pts, cols, strand_spread, root_rad = work[s]
         if presampled:
             rp = pts
             rc = cols
