@@ -607,18 +607,24 @@
     // (eye reflection shells) get the same additive reflection shell as those
     // the user lowered by hand.
     if ((opOvr !== null || base.defaultOpacity) && !/^hair/i.test(m.name || '')) factor = overlayFactorFor(opacity);
-    u.reflect = reflect;
-    u.factor = factor;
     if (factor > 0.0001) {
+      // ensureReflectOverlay initialises u.factor/u.reflect, so assign them
+      // after it or the very first sync leaves the shell hidden (factor 0).
       ensureReflectOverlay(u);
+      u.reflect = reflect;
+      u.factor = factor;
       var om = u.ovMat;
       om.roughness = m.roughness;
       om.envMapIntensity = envIntensity * reflect * factor;
       om.specularIntensity = (base.specularIntensity || 1) * reflect * factor;
       om.visible = true;
-    } else if (u.ovMesh) {
-      u.ovMat.visible = false;
-      u.ovMesh.visible = false;
+    } else {
+      u.reflect = reflect;
+      u.factor = 0;
+      if (u.ovMesh) {
+        u.ovMat.visible = false;
+        u.ovMesh.visible = false;
+      }
     }
   }
   function syncOverlayVisibility() {
