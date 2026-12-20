@@ -470,6 +470,7 @@
   var matOvr = { version: 1, overrides: {} };
   var matBase = {};
   var matPanelEntries = null;
+  var hairMorphMeshes = {};
   var matSaveTimer = 0;
   var matSaveSeq = 0;
 
@@ -511,6 +512,28 @@
     if ('envMapIntensity' in m) m.envMapIntensity = envIntensity * reflect;
     if ('specularIntensity' in m) m.specularIntensity = base.specularIntensity * reflect;
   }
+  function captureHairMorph(root) {
+    hairMorphMeshes = {};
+    if (!root) return;
+    root.traverse(function (o) {
+      if (!o.isMesh || !o.material || !o.morphTargetInfluences || !o.morphTargetInfluences.length) return;
+      var mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (var i = 0; i < mats.length; i++) {
+        var nm = mats[i] && mats[i].name;
+        if (nm && /^hair/i.test(nm)) { hairMorphMeshes[nm] = o; break; }
+      }
+    });
+  }
+  function applyHairMorphFor(name) {
+    var mesh = hairMorphMeshes[name];
+    if (!mesh || !mesh.morphTargetInfluences || !mesh.morphTargetInfluences.length) return;
+    var ov = matOverrideOf(name);
+    var tip = ov && typeof ov.tip === 'number' ? clamp(ov.tip, 0, 1) : 0;
+    mesh.morphTargetInfluences[0] = tip;
+  }
+  function applyAllHairMorph() {
+    Object.keys(hairMorphMeshes).forEach(applyHairMorphFor);
+  }
   function applyAllOverrides(root) {
     if (!root) return;
     root.traverse(function (o) {
@@ -518,6 +541,7 @@
       var mats = Array.isArray(o.material) ? o.material : [o.material];
       mats.forEach(applyOverrideToMat);
     });
+    applyAllHairMorph();
   }
   function setMatEdStatus(e, msg, kind) {
     if (!e || !e._status) return;
@@ -599,7 +623,7 @@
       };
     }
     function edFmt(k, v) {
-      if (k === 'opacity') return Math.round(v * 100) + '%';
+      if (k === 'opacity' || k === 'tip') return Math.round(v * 100) + '%';
       if (k === 'reflect') return v.toFixed(2) + '×';
       return v.toFixed(2);
     }
@@ -610,10 +634,12 @@
         opacity: ov && typeof ov.opacity === 'number' ? ov.opacity : b.opacity,
         roughness: ov && typeof ov.roughness === 'number' ? ov.roughness : b.roughness,
         metalness: ov && typeof ov.metalness === 'number' ? ov.metalness : b.metalness,
-        reflect: ov && typeof ov.reflect === 'number' ? ov.reflect : 1
+        reflect: ov && typeof ov.reflect === 'number' ? ov.reflect : 1,
+        tip: ov && typeof ov.tip === 'number' ? ov.tip : 0
       };
       Object.keys(vals).forEach(function (k) {
         var c = e._ctl[k];
+        if (!c) return;
         var v = clamp(vals[k], 0, c.max);
         c.rg.value = String(v);
         c.val.textContent = edFmt(k, v);
@@ -630,6 +656,10 @@
       if (Math.abs(me - b.metalness) > 0.0051) { ov.metalness = Math.round(me * 1000) / 1000; has = true; }
       var re = parseFloat(ctl.reflect.rg.value);
       if (Math.abs(re - 1) > 0.0251) { ov.reflect = Math.round(re * 1000) / 1000; has = true; }
+      if (ctl.tip) {
+        var tp = parseFloat(ctl.tip.rg.value);
+        if (tp > 0.0051) { ov.tip = Math.round(tp * 1000) / 1000; has = true; }
+      }
       return has ? ov : null;
     }
 
@@ -686,6 +716,9 @@
       addEdRow('粗糙度', 'roughness', 0, 1, 0.01);
       addEdRow('金属度', 'metalness', 0, 1, 0.01);
       addEdRow('反光强度', 'reflect', 0, 4, 0.05);
+      if (hairMorphMeshes[e.name]) {
+        addEdRow('发尾收拢', 'tip', 0, 1, 0.05);
+      }
       var foot = document.createElement('div');
       foot.className = 'mp-ed-foot';
       var rst = document.createElement('button');
@@ -734,17 +767,20 @@
       rst.addEventListener('click', function () {
         if (matOvr.overrides) delete matOvr.overrides[e.name];
         applyOverrideToMat(e.mat);
+        applyHairMorphFor(e.name);
         syncEditor(e);
         setMatEdStatus(e, '已恢复默认', 'ok');
         scheduleMatSave();
       });
-      ['opacity', 'roughness', 'metalness', 'reflect'].forEach(function (k) {
+      ['opacity', 'roughness', 'metalness', 'reflect', 'tip'].forEach(function (k) {
+        if (!ctl[k]) return;
         ctl[k].rg.addEventListener('input', function () {
           var ov = readEditorOverride(e);
           if (!matOvr.overrides || typeof matOvr.overrides !== 'object') matOvr.overrides = {};
           if (ov) matOvr.overrides[e.name] = ov;
           else delete matOvr.overrides[e.name];
           applyOverrideToMat(e.mat);
+          applyHairMorphFor(e.name);
           var c = ctl[k];
           var v = parseFloat(c.rg.value);
           c.val.textContent = edFmt(k, v);
@@ -1118,6 +1154,7 @@
       });
     });
     captureMaterialBase(model);
+    captureHairMorph(model);
     applyAllOverrides(model);
     scene.add(model);
 
