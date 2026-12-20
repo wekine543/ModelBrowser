@@ -788,7 +788,11 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     # both halves share paired roots, rebuild the straight side from the
     # mirrored curled guides so the hairstyle stays symmetric.
     def _repair_uncurled_guides(parts, S, P):
-        if S < 4:
+        # Only sparse stylised systems (buns/bangs, a handful of guides) have
+        # unambiguous left/right root pairs. On dense long hair the 3 cm
+        # mirror tolerance matches the wrong neighbour and drags strands
+        # across the face/neck, so leave those systems untouched.
+        if S < 4 or S > 64:
             return
         plist = []
         clist = []
@@ -877,7 +881,12 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
             if a < len(raw_guides) and b < len(raw_guides) and c < len(raw_guides):
                 if len(raw_guides[a]) >= 2 and len(raw_guides[b]) >= 2 and len(raw_guides[c]) >= 2:
                     tris.append((a, b, c))
-    if tris:
+    # Barycentric blending is only used when VaM's Length sliders actually
+    # shorten the strands (short/curly styles). Long hair with _Length = 1
+    # keeps the per-guide ribbons: blending neighboring long guides across a
+    # scalp triangle drags sparse strands over the neck and face.
+    use_bary = bool(tris) and max(length_choices or [1.0]) < 0.95
+    if use_bary:
         def _sample_idx(raw, t):
             m = len(raw)
             if m == 1:

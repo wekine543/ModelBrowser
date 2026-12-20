@@ -197,8 +197,8 @@ def main():
     try:
         app.launch()
         st, h = app.req("/api/health")
-        assert st == 200 and h.get("stage") == "M3" and h.get("version") == "0.4.9", h
-        print("PASS  health stage=M3 version=0.4.9")
+        assert st == 200 and h.get("stage") == "M3" and h.get("version") == "0.4.10", h
+        print("PASS  health stage=M3 version=0.4.10")
 
         # ------------------------------------------------------- settings GET --
         st, s = app.req("/api/settings")
