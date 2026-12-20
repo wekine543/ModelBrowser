@@ -731,6 +731,10 @@ HAIR_ROOT_NORMAL = 0.35
 # some exports leave it near 0.5, which would scatter sub-strands half a metre
 # away from their guide. Cap it to the normal working range.
 HAIR_SPREAD_MAX = 0.03
+# HairOpt clips a strand at dot(_Length, barycentric) of its guide length.
+# Materials with essentially zero _Length (hair hidden, scalp-only exports)
+# would only yield invisible strands, so the system is skipped.
+HAIR_MIN_LENGTH_FRACTION = 0.03
 
 
 def _guide_root_radii(roots, spread):
@@ -777,6 +781,22 @@ def _guide_root_radii(roots, spread):
     return radii
 
 
+def hair_length_weights(mt):
+    """_Length.xyz as three barycentric weights (0..1).
+
+    HairOpt clips a strand at dot(_Length, barycentric) of its guide length, so
+    a zero component is meaningful (that scalp corner contributes nothing) and
+    must stay in place instead of being dropped. Returns None when absent or
+    all zero (no clipping).
+    """
+    lv = mt['vectors'].get('_Length')
+    if not lv or len(lv) < 3:
+        return None
+    w = [float(c) if isinstance(c, (int, float)) and math.isfinite(c) and c > 0 else 0.0
+         for c in lv[:3]]
+    return w if max(w) > 0 else None
+
+
 def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     """Expand one hair system into (pos, nor, col, idx) arrays.
 
@@ -795,14 +815,10 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     if not math.isfinite(spread_raw) or spread_raw < 0.0:
         spread_raw = 0.012
     spread = min(spread_raw, HAIR_SPREAD_MAX)
-    # VaM's HairOpt uses _Length (Length1/2/3, metres) to cap rendered strand
-    # length; without it long curly guides show their full, often tangled length.
-    lens_vec = mt['vectors'].get('_Length')
-    length_choices = []
-    if lens_vec:
-        for c in lens_vec[:3]:
-            if isinstance(c, (int, float)) and math.isfinite(c) and c > 0:
-                length_choices.append(float(c))
+    # VaM's HairOpt uses _Length (Length1/2/3, fraction 0..1) as
+    # dot(_Length, barycentric) to cap the rendered strand length; without it
+    # long curly guides show their full, often tangled length.
+    length_weights = hair_length_weights(mt)
     light = h['lightCenter']
     sx = -1.0 if mirror else 1.0
     rng = random.Random(7919 + hi * 131)
@@ -938,9 +954,9 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
                     r2 = 1.0 - r2
                 r3 = 1.0 - r1 - r2
                 factor = 1.0
-                if length_choices:
-                    ls = (length_choices + length_choices)[:3]
-                    factor = r1 * ls[0] + r2 * ls[1] + r3 * ls[2]
+                if length_weights:
+                    lw = length_weights
+                    factor = r1 * lw[0] + r2 * lw[1] + r3 * lw[2]
                     factor = max(0.02, min(1.0, factor))
                 pts_g = []
                 cols_g = []
@@ -994,8 +1010,8 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
                 cols.append((p[3], p[4], p[5]))
             if len(pts) < 2:
                 continue
-            if length_choices:
-                factor = length_choices[(s + hi) % len(length_choices)]
+            if length_weights:
+                factor = length_weights[(s + hi) % 3]
                 if math.isfinite(factor):
                     factor = max(0.02, min(1.0, factor))
                     if factor < 0.999:
@@ -1552,12 +1568,17 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         h = snap['hair'][hi]
         if h.get('strands', 0) <= 0 or not h.get('particles'):
             continue
+        mt = mats[h['mat']]
+        lw = hair_length_weights(mt)
+        if lw and max(lw) < HAIR_MIN_LENGTH_FRACTION:
+            log('头发 %d: _Length 过小（%s），按不可见跳过' %
+                (hi, '/'.join('%.3g' % x for x in lw)))
+            continue
         ha = build_hair_arrays(snap, hi, hair_density, hair_points,
                                hair_width_mm / 1000.0, mirror)
         pos, nor, colb, inds, nstr, ntris, morphs = ha
         if not inds:
             continue
-        mt = mats[h['mat']]
         plan = dict(alpha_mode='OPAQUE', cutoff=0.0, color=[1.0, 1.0, 1.0, 1.0],
                     double_sided=True, roughness=0.52)
         gname = 'hair%02d_%s' % (hi, base.safe_name(mt['name'], 'hair'))
