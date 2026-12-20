@@ -607,6 +607,10 @@ def material_group_hint(name, shader='', hair=False):
 EYE_REFLECT_DEFAULTS = dict(opacity=0.04, roughness=0.21, metalness=0.0, reflect=0.1)
 EYE_REFLECT_MIN_SCORE = 3.0
 
+# Every hair-group material (HairOpt strands and painted scalp caps) starts
+# with this tuned baseline: fully opaque, matte, subtle 0.07x reflection.
+HAIR_DEFAULTS = dict(opacity=1.0, roughness=0.0, metalness=0.0, reflect=0.07)
+
 
 def _eye_reflect_score(m):
     """How strongly a material looks like an eye reflection shell."""
@@ -1851,7 +1855,12 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
                 tick('GLB 贴图')
         gname = 'm%02d_%s' % (mi, base.safe_name(m['name'], 'mat'))
         grp = material_group_hint(m.get('name', ''), m.get('shader', ''))
-        defs = EYE_REFLECT_DEFAULTS if mi == eye_refl_mi else None
+        if grp == '头发':
+            defs = HAIR_DEFAULTS
+        elif mi == eye_refl_mi:
+            defs = EYE_REFLECT_DEFAULTS
+        else:
+            defs = None
         gm = gb.material(gname, plan, ct, ntex, group=grp, defaults=defs)
         mat_idx_cache[mi] = gm
         return gm
@@ -1992,7 +2001,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         plan = dict(alpha_mode='OPAQUE', cutoff=0.0, color=[1.0, 1.0, 1.0, 1.0],
                     double_sided=True, roughness=0.52)
         gname = 'hair%02d_%s' % (hi, base.safe_name(mt['name'], 'hair'))
-        gi = gb.material(gname, plan, None, None, group='头发')
+        gi = gb.material(gname, plan, None, None, group='头发', defaults=HAIR_DEFAULTS)
         nvert = len(pos) // 3
         mn = [min(pos[0::3]), min(pos[1::3]), min(pos[2::3])]
         mx = [max(pos[0::3]), max(pos[1::3]), max(pos[2::3])]
