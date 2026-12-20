@@ -219,7 +219,7 @@ public sealed class LocalServer : IAsyncDisposable
                     AppSettingsStore.Save(candidate);
                     ServerLog("settings updated python=" + candidate.PythonPath + " browser=" + candidate.BrowserPath +
                               " hairDensity=" + candidate.HairDensity + " hairPoints=" + candidate.HairPoints +
-                              " hairWidth=" + candidate.HairWidth + " mirror=" + candidate.MirrorX + " flip=" + candidate.TexFlip +
+                              " hairWidth=" + candidate.HairWidth + " smooth=" + candidate.SmoothEdges + " mirror=" + candidate.MirrorX + " flip=" + candidate.TexFlip +
                               " idle=" + candidate.ConvertIdleTimeoutSec + " max=" + candidate.ConvertMaxTimeoutSec +
                               " dataDir=" + candidate.DataDir);
                     await WriteJsonAsync(res, 200, BuildSettingsResponse());
@@ -529,7 +529,7 @@ public sealed class LocalServer : IAsyncDisposable
             limits = new
             {
                 hairDensity = new[] { 1, 40 },
-                hairPoints = new[] { 4, 64 },
+                hairPoints = new[] { 4, 96 },
                 hairWidth = new[] { 0, 5 },
                 convertIdleTimeoutSec = new[] { 10, 3600 },
                 convertMaxTimeoutSec = new[] { 30, 7200 },
@@ -611,7 +611,7 @@ public sealed class LocalServer : IAsyncDisposable
                     target.HairDensity = RequireInt(v, "hairDensity", 1, 40);
                     break;
                 case "hairPoints":
-                    target.HairPoints = RequireInt(v, "hairPoints", 4, 64);
+                    target.HairPoints = RequireInt(v, "hairPoints", 4, 96);
                     break;
                 case "hairWidth":
                     target.HairWidth = RequireDouble(v, "hairWidth", 0, 5);
@@ -621,6 +621,9 @@ public sealed class LocalServer : IAsyncDisposable
                     break;
                 case "texFlip":
                     target.TexFlip = RequireBool(v, "texFlip");
+                    break;
+                case "smoothEdges":
+                    target.SmoothEdges = RequireBool(v, "smoothEdges");
                     break;
                 case "convertIdleTimeoutSec":
                     target.ConvertIdleTimeoutSec = RequireInt(v, "convertIdleTimeoutSec", 10, 3600);

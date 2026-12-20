@@ -411,7 +411,9 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     light = h['lightCenter']
     sx = -1.0 if mirror else 1.0
     rng = random.Random(7919 + hi * 131)
-    N = max(4, min(points, P))
+    # Smooth curve: oversample the guide polyline with Catmull-Rom; never
+    # clamp to the guide point count (that only produced the raw polyline).
+    N = max(4, points)
     K = max(1, density)
     halfw0 = max(0.00005, width_m * 0.5)
     pos = array.array('f')
@@ -531,6 +533,91 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
 
 
 # ---------------------------------------------------------------------------
+# Phong tessellation for smooth silhouettes
+# ---------------------------------------------------------------------------
+# Organic / cloth materials only; hard-surface parts (teeth, nails, sneakers,
+# accessories) keep their original crisp edges.
+SMOOTH_MATERIALS = frozenset((
+    'legs-1', 'face-1', 'hands-1', 'neck-1', 'torso-1', 'forearms-1',
+    'feet-1', 'shoulders-1', 'head-1', 'hips-1', 'ears-1', 'nipples-1',
+    'lips-1', 'fabric',
+))
+PHONG_ALPHA = 0.75
+
+
+def want_smooth(name):
+    return (name or '').strip().lower().split(':')[0] in SMOOTH_MATERIALS
+
+
+def phong_tessellate(pos, nor, uv, inds, alpha=PHONG_ALPHA):
+    """Subdivide triangles once and bend edge midpoints along the vertex
+    normals (Phong tessellation). Open mesh borders stay linear so adjacent
+    body parts never crack apart."""
+    out_pos = array.array('f', pos)
+    out_nor = array.array('f', nor)
+    out_uv = array.array('f', uv) if uv is not None else None
+    use = {}
+    nt = len(inds) // 3
+    for t in range(nt):
+        a, b, c = inds[t * 3], inds[t * 3 + 1], inds[t * 3 + 2]
+        for e in ((a, b), (b, c), (c, a)):
+            k = (e[0], e[1]) if e[0] < e[1] else (e[1], e[0])
+            use[k] = use.get(k, 0) + 1
+    mids = {}
+
+    def midpoint(i, j):
+        k = (i, j) if i < j else (j, i)
+        m = mids.get(k)
+        if m is not None:
+            return m
+        ia, ib = i * 3, j * 3
+        ax, ay, az = pos[ia], pos[ia + 1], pos[ia + 2]
+        bx, by, bz = pos[ib], pos[ib + 1], pos[ib + 2]
+        mx, my, mz = (ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5
+        nax, nay, naz = nor[ia], nor[ia + 1], nor[ia + 2]
+        nbx, nby, nbz = nor[ib], nor[ib + 1], nor[ib + 2]
+        nx, ny, nz = nax + nbx, nay + nby, naz + nbz
+        nl = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nl > 1e-9:
+            nx /= nl
+            ny /= nl
+            nz /= nl
+        else:
+            nx, ny, nz = nax, nay, naz
+        if use.get(k, 0) == 1:
+            # border edge: keep the straight seam
+            px, py, pz = mx, my, mz
+        else:
+            # project onto both vertex tangent planes, then blend
+            da = (mx - ax) * nax + (my - ay) * nay + (mz - az) * naz
+            db = (mx - bx) * nbx + (my - by) * nby + (mz - bz) * nbz
+            fx = (mx - nax * da + mx - nbx * db) * 0.5
+            fy = (my - nay * da + my - nby * db) * 0.5
+            fz = (mz - naz * da + mz - nbz * db) * 0.5
+            px = mx + (fx - mx) * alpha
+            py = my + (fy - my) * alpha
+            pz = mz + (fz - mz) * alpha
+        idx = len(out_pos) // 3
+        out_pos.extend((px, py, pz))
+        out_nor.extend((nx, ny, nz))
+        if out_uv is not None:
+            ua, va = uv[i * 2], uv[i * 2 + 1]
+            ub, vb = uv[j * 2], uv[j * 2 + 1]
+            out_uv.extend(((ua + ub) * 0.5, (va + vb) * 0.5))
+        mids[k] = idx
+        return idx
+
+    out_inds = array.array('I')
+    for t in range(nt):
+        a, b, c = inds[t * 3], inds[t * 3 + 1], inds[t * 3 + 2]
+        ab = midpoint(a, b)
+        bc = midpoint(b, c)
+        ca = midpoint(c, a)
+        out_inds.extend((a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca))
+    return out_pos, out_nor, out_uv, out_inds
+
+
+# ---------------------------------------------------------------------------
 # GLB container writer
 # ---------------------------------------------------------------------------
 class GlbBuilder:
@@ -607,7 +694,8 @@ class GlbBuilder:
 # Main export
 # ---------------------------------------------------------------------------
 def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
-               hair_density=10, hair_points=16, hair_width_mm=0.45, log=None, progress=None):
+               hair_density=10, hair_points=48, hair_width_mm=0.45,
+               smooth_edges=True, smooth_levels=1, log=None, progress=None):
     t0 = time.time()
     log = log or (lambda s: None)
     store = GlbStore(p2c_dir, tex_flip)
@@ -782,8 +870,12 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         if not inds:
             counts['empty'] += 1
             continue
+        # bend coarse triangles along their normals so silhouettes read as curves
+        if smooth_edges and topo == 0 and has_vn and want_smooth(m['name']):
+            for _ in range(max(1, smooth_levels)):
+                pos, nor, uv, inds = phong_tessellate(pos, nor, uv if has_vt else None, inds)
         # accessors
-        np_ = len(order)
+        np_ = len(pos) // 3
         mn = [min(pos[0::3]), min(pos[1::3]), min(pos[2::3])]
         mx = [max(pos[0::3]), max(pos[1::3]), max(pos[2::3])]
         ap = gb.add_accessor(pos.tobytes(), 5126, np_, 'VEC3', 34962, (mn, mx))
@@ -940,8 +1032,10 @@ def _cli(argv):
     mirror = True
     flip = True
     density = 10
-    points = 16
+    points = 48
     width_mm = 0.45
+    smooth_edges = True
+    smooth_levels = 1
     target = None
     i = 0
     while i < len(argv):
@@ -964,6 +1058,12 @@ def _cli(argv):
         elif a == '--hair-width':
             width_mm = float(argv[i + 1])
             i += 2
+        elif a == '--no-smooth':
+            smooth_edges = False
+            i += 1
+        elif a == '--smooth-levels':
+            smooth_levels = max(1, min(3, int(argv[i + 1])))
+            i += 2
         else:
             target = a
             i += 1
@@ -981,7 +1081,8 @@ def _cli(argv):
     if b.endswith('_obj'):
         b = b[:-4]
     res = export_glb(snap, p2c, os.path.join(out_dir, b + '.glb'), b, mirror, flip,
-                     density, points, width_mm, log=print)
+                     density, points, width_mm,
+                     smooth_edges=smooth_edges, smooth_levels=smooth_levels, log=print)
     for n in res['notes'][:20]:
         print('TEX', n)
     for w in res['warnings'][:20]:

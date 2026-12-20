@@ -884,7 +884,8 @@ def usage():
     print('  --no-glb            不导出 GLB 模型和网页查看器（只出 OBJ）')
     print('  --glb-only          只导出 GLB（跳过 OBJ / MTL / 贴图文件 / 网页查看器，供模型浏览器使用）')
     print('  --hair-density N    GLB 每根引导发束细分成多少根发丝（默认 10）')
-    print('  --hair-points N     GLB 每根发丝沿长度的采样点数（默认 16）')
+    print('  --hair-points N     GLB 每根发丝沿长度的采样点数（默认 48；低于引导点数时会降采样，显折线）')
+    print('  --no-smooth         关闭模型轮廓平滑（默认对皮肤/衣物做 Phong 细分，减少低模折线）')
     print('  --view-max-mb N      GLB 不超过该大小( MB )时内嵌进网页查看器（默认 96）')
     print('  --progress          额外输出 PROGRESS / OUTPUT_DIR 结构化行（供界面调用）')
 
@@ -932,8 +933,9 @@ def main(argv):
     progress_on = False
     no_glb = False
     glb_only = False
+    smooth_edges = True
     hair_density = 10
-    hair_points = 16
+    hair_points = 48
     view_max_mb = 96.0
     targets = []
     i = 0
@@ -974,6 +976,9 @@ def main(argv):
             i += 1
         elif a == '--glb-only':
             glb_only = True
+            i += 1
+        elif a == '--no-smooth':
+            smooth_edges = False
             i += 1
         elif a == '--hair-density':
             if i + 1 >= len(argv):
@@ -1047,6 +1052,7 @@ def main(argv):
             mirror=mirror, tex_flip=tex_flip,
             hair_density=hair_density, hair_points=hair_points,
             hair_width_mm=hair_width if hair_width else 0.45,
+            smooth_edges=smooth_edges,
             log=log,
             progress=(lambda d, t, lb: emit(d, t, lb)) if progress_on else None)
         lines = []
@@ -1158,6 +1164,7 @@ def main(argv):
             mirror=mirror, tex_flip=tex_flip,
             hair_density=hair_density, hair_points=hair_points,
             hair_width_mm=hair_width if hair_width else 0.45,
+            smooth_edges=smooth_edges,
             log=log, progress=glb_progress if progress_on else None)
         view_files = glbmod.install_viewer(out_dir, safe_base, glb_res['size'], view_max_mb, log)
 

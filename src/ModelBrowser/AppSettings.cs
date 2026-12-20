@@ -11,7 +11,8 @@ public sealed class AppSettings
     public string PythonPath { get; set; } = "";
     public string BrowserPath { get; set; } = "";
     public int HairDensity { get; set; } = 10;
-    public int HairPoints { get; set; } = 16;
+    public int HairPoints { get; set; } = 48;
+    public bool SmoothEdges { get; set; } = true;
     public double HairWidth { get; set; } = 0;
     public bool MirrorX { get; set; } = true;
     public bool TexFlip { get; set; } = true;
@@ -75,8 +76,8 @@ public static class AppSettingsStore
         s.BrowserPath = (s.BrowserPath ?? "").Trim().Trim('"');
         if (s.HairDensity <= 0) s.HairDensity = 10;
         s.HairDensity = Math.Clamp(s.HairDensity, 1, 40);
-        if (s.HairPoints <= 0) s.HairPoints = 16;
-        s.HairPoints = Math.Clamp(s.HairPoints, 4, 64);
+        if (s.HairPoints <= 0) s.HairPoints = 48;
+        s.HairPoints = Math.Clamp(s.HairPoints, 4, 96);
         if (double.IsNaN(s.HairWidth) || s.HairWidth < 0) s.HairWidth = 0;
         s.HairWidth = Math.Min(s.HairWidth, 5);
         if (s.ConvertIdleTimeoutSec <= 0) s.ConvertIdleTimeoutSec = 300;

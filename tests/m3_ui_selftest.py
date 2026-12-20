@@ -126,8 +126,8 @@ window.chrome.webview = {
         # ------------------------------------------------------- settings UI --
         ws.ev("document.getElementById('settingsBtn').click(); true")
         wait_for(lambda: ws.ev("!document.getElementById('modalMask').hidden && document.getElementById('modalTitle').textContent === '设置' && !!document.getElementById('setHairDensity')"), 10, "settings modal")
-        vals = ws.ev("({hd:document.getElementById('setHairDensity').value, hp:document.getElementById('setHairPoints').value, hw:document.getElementById('setHairWidth').value, idle:document.getElementById('setIdleTimeout').value, det:document.getElementById('setPythonDetect').textContent, br:document.getElementById('setBrowserDetect').textContent, hint:document.getElementById('setDataHint').textContent})")
-        assert vals["hd"] == "10" and vals["hp"] == "16" and vals["hw"] == "0" and vals["idle"] == "300", vals
+        vals = ws.ev("({hd:document.getElementById('setHairDensity').value, hp:document.getElementById('setHairPoints').value, hw:document.getElementById('setHairWidth').value, idle:document.getElementById('setIdleTimeout').value, sm:document.getElementById('setSmoothEdges').checked, det:document.getElementById('setPythonDetect').textContent, br:document.getElementById('setBrowserDetect').textContent, hint:document.getElementById('setDataHint').textContent})")
+        assert vals["hd"] == "10" and vals["hp"] == "48" and vals["hw"] == "0" and vals["idle"] == "300" and vals["sm"] is True, vals
         assert "python.exe" in vals["det"] and "chrome" in vals["br"].lower(), vals
         assert os.path.join(work, "data") in vals["hint"] and settings_file in vals["hint"], vals
         print("PASS  settings modal shows defaults + detected paths")
@@ -145,13 +145,15 @@ window.chrome.webview = {
         print("PASS  invalid setting shows inline error:", ws.ev("document.getElementById('modalErr').textContent"))
 
         # valid save
-        ws.ev("document.getElementById('setHairDensity').value = '7'; document.getElementById('setHairPoints').value = '12'; document.getElementById('setHairWidth').value = '0.5'; document.getElementById('settingsSave').click(); true")
+        ws.ev("document.getElementById('setHairDensity').value = '7'; document.getElementById('setHairPoints').value = '12'; document.getElementById('setHairWidth').value = '0.5'; document.getElementById('setSmoothEdges').checked = false; document.getElementById('settingsSave').click(); true")
         wait_for(lambda: ws.ev("document.getElementById('modalMask').hidden"), 10, "settings modal closed after save")
         st = page_api("/api/settings")
         cfg = st["body"]["settings"]
         assert st["status"] == 200 and cfg["hairDensity"] == 7 and cfg["hairPoints"] == 12 and abs(cfg["hairWidth"] - 0.5) < 1e-9, cfg
+        assert cfg["smoothEdges"] is False, cfg
         disk = json.load(open(settings_file, encoding="utf-8"))
         assert disk["hairDensity"] == 7 and disk["hairPoints"] == 12 and abs(disk["hairWidth"] - 0.5) < 1e-9, disk
+        assert disk["smoothEdges"] is False, disk
         assert ws.ev("document.getElementById('toast').textContent.indexOf('设置已保存') >= 0"), "save toast"
         print("PASS  settings saved from modal -> API + disk updated")
 
@@ -159,7 +161,7 @@ window.chrome.webview = {
         ws.ev("document.getElementById('settingsBtn').click(); true")
         wait_for(lambda: ws.ev("!document.getElementById('modalMask').hidden && document.getElementById('setHairDensity').value === '7'"), 10, "settings modal reopened")
         ws.ev("document.getElementById('settingsReset').click(); true")
-        assert ws.ev("document.getElementById('setHairDensity').value === '10' && document.getElementById('setHairPoints').value === '16' && document.getElementById('setHairWidth').value === '0' && document.getElementById('setIdleTimeout').value === '300'"), "reset values"
+        assert ws.ev("document.getElementById('setHairDensity').value === '10' && document.getElementById('setHairPoints').value === '48' && document.getElementById('setSmoothEdges').checked === true && document.getElementById('setHairWidth').value === '0' && document.getElementById('setIdleTimeout').value === '300'"), "reset values"
         ws.ev("(function(){var bs=document.querySelectorAll('#modalFoot button'); for(var i=0;i<bs.length;i++){if(bs[i].textContent==='取消'){bs[i].click();return true;}} return false;})()")
         wait_for(lambda: ws.ev("document.getElementById('modalMask').hidden"), 5, "settings modal cancelled")
         st = page_api("/api/settings")

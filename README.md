@@ -2,7 +2,7 @@
 
 本地离线的 3D 模型库 + 查看器：把 VaM CUA 导出（`.assetbundle` + 同名 `.assetbundle.p2c`）和 `.glb` 收进一个数据文件夹，后台自动转换/入库并生成缩略图，用缩略图网格浏览、查找，点开即可查看并调节光照。
 
-- 当前进度：**M3 完成：`.assetbundle` 转换导入队列（进度/取消/超时/重试）+ 设置**（M4 收尾待做）
+- 当前进度：**M3 完成 + 0.4.1 轮廓/头发平滑优化**（M4 收尾待做）
 - 方案文档：[`开发设计文档.md`](开发设计文档.md)
 - 运行：双击 `publish\ModelBrowser.exe`（单文件，需要 .NET 8 WindowsDesktop 运行时；WebView2 运行时由系统 Edge 提供；转换需要本机 Python 3）
 
@@ -15,7 +15,7 @@
 3. 右下角「导入队列」实时显示阶段：`排队中 → 转换 GLB（明细行/百分比进度条） → 写入模型库 → 生成缩略图 → 导入完成`；失败显示错误原因。进行中任务可点「取消」（会立即结束 Python 进程树并清理临时文件），失败/已取消任务可点「重试」。
 4. 再次拖入相同模型会弹窗询问「取消导入 / 替换已有」（保留原 id、名称和专属光照，只换模型并重生成缩略图）。
 5. 卡片悬停可重命名、重新生成缩略图、删除（整个模型文件夹送 Windows 回收站）。
-6. 顶栏「设置」可调：Python 路径（留空自动探测，显示当前生效路径）、头发细分密度（默认 10）、发丝采样点数（默认 16）、发丝宽度 mm（0=自动）、镜像 X 轴、贴图上下翻转、无进度超时（默认 300 秒）、最长时限（默认 900 秒）、缩略图浏览器路径、数据目录。设置保存在 `%LOCALAPPDATA%\ModelBrowser\settings.json`（可用环境变量 `MODELBROWSER_SETTINGS` 覆盖路径），保存后对下一次转换/截图立即生效；数据目录修改在下次启动生效。
+6. 顶栏「设置」可调：Python 路径（留空自动探测，显示当前生效路径）、头发细分密度（默认 10）、发丝采样点数（默认 48，4～96，越大越顺滑）、发丝宽度 mm（0=自动）、曲面平滑（默认开，减少低模轮廓折线）、镜像 X 轴、贴图上下翻转、无进度超时（默认 300 秒）、最长时限（默认 900 秒）、缩略图浏览器路径、数据目录。设置保存在 `%LOCALAPPDATA%\ModelBrowser\settings.json`（可用环境变量 `MODELBROWSER_SETTINGS` 覆盖路径），保存后对下一次转换/截图立即生效；数据目录修改在下次启动生效。
 
 ## M3 已实现
 
@@ -28,6 +28,16 @@
 | 设置 API/页面 | 完成 | `GET/POST /api/settings`：数值范围与路径校验（非法返回 400 中文原因）；返回当前生效/自动探测的 Python 与浏览器路径、数据目录待重启提示；前端模态框支持「恢复默认（仅填表）/取消/保存」与行内错误 |
 | 输入校验 | 完成 | `.assetbundle` 缺少 `.p2c\snapshot.p2cn` 立即失败并提示；`.p2c` 文件夹自动配对同名 `.assetbundle`，找不到则明确报错 |
 | 发布 | 完成 | `publish\` 含 `ModelBrowser.exe`、`web\`、`scripts\`（`PYTHONDONTWRITEBYTECODE=1`，运行时不在 scripts 里生成 `__pycache__`） |
+
+## 0.4.1 轮廓与头发平滑优化
+
+| 项 | 说明 |
+|---|---|
+| 头发顺滑 | 旧版采样点数被引导点数封顶（默认 16 会把 28/36 点引导线降采样成折线）；现改为按设置值向上重采样（Catmull-Rom 样条），默认 48 点，可调 4～96 |
+| 模型轮廓 | 源 `.assetbundle` 的低模皮肤/衣物在转换时做 1 级 Phong 细分：每个三角面一分为四，边中点沿顶点法线弯曲；网格开边界保持直线，相邻部件不裂缝；牙齿、指甲、鞋、饰品等硬表面跳过 |
+| 开关 | 设置页「曲面平滑」默认开，关闭后转换传 `--no-smooth`；脚本也支持 `--smooth-levels N`（1～3，默认 1） |
+| 实测（Preview_June） | 455,168 → 1,367,050 三角面（模型 203,330 + 头发 1,163,720）；GLB 35.6 → 67.4 MB；转换 23.4 → 约 25～27 秒；缩略图 720×900 正常 |
+| 回退 | 设置关闭「曲面平滑」+ 发丝采样点数 16，转换为 `--no-smooth --hair-points 16`，实测输出与旧版一致：455,168 三角面 / 35,624,532 字节 |
 
 ## 运行与调试
 
@@ -51,17 +61,17 @@ python tests\seed_sample.py                     # 重建 publish\data 的演示�
 
 ## 自测结果（2026-12-20）
 
-`tests\m3_selftest.py`（真实 `Preview_June.assetbundle`，默认头发参数，转换约 31 秒）：
+`tests\m3_selftest.py`（真实 `Preview_June.assetbundle`，默认参数，转换约 27 秒）：
 
 ```
-PASS  health stage=M3 version=0.4.0-m3
+PASS  health stage=M3 version=0.4.1
 PASS  settings defaults, detected python=python.exe browser=chrome.exe
-PASS  settings POST persists to disk, 11 invalid payloads -> 400, auth enforced
+PASS  settings POST persists to disk, 12 invalid payloads -> 400, auth enforced
 PASS  dataDir change reports pending (restart required)
 PASS  .assetbundle without .p2c and lone .p2c folder fail with clear errors
 PASS  missing conversion script -> failed '找不到转换脚本：scripts\p2c_to_obj.py'
-PASS  real export converted in 31.2s: progress=81 events, statuses -> ready, temp cleaned
-PASS  model.json p2c name=Preview_June tris=455168 bytes=35624532 thumbnail 720x900 sha ok
+PASS  real export converted in 26.7s: progress=82 events, statuses -> ready, temp cleaned
+PASS  model.json p2c name=Preview_June tris=1367050 bytes=70725196 thumbnail 720x900 sha ok
 PASS  .p2c folder pairs with sibling .assetbundle; cancel cleans temp
 PASS  converted duplicate pauses, cancel keeps 1 model and cleans temp
 PASS  running conversion cancelled in 0.3s, temp cleaned

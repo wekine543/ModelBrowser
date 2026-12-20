@@ -980,8 +980,8 @@
       var fields = {};
       var defaults = {
         setPythonPath: '', setBrowserPath: '', setDataDir: '',
-        setHairDensity: 10, setHairPoints: 16, setHairWidth: 0,
-        setIdleTimeout: 300, setMaxTimeout: 900, setMirrorX: true, setTexFlip: true
+        setHairDensity: 10, setHairPoints: 48, setHairWidth: 0,
+        setIdleTimeout: 300, setMaxTimeout: 900, setMirrorX: true, setTexFlip: true, setSmoothEdges: true
       };
       function num(id, value, attrs) {
         fields[id] = makeTextInput(id, 'number', value, attrs);
@@ -1019,8 +1019,17 @@
           (d.python ? '' : ' <span class="set-hint-warn">未找到可用 Python 3，.assetbundle 转换会失败</span>');
         grid.appendChild(det);
         grid.appendChild(settingField('头发细分密度（每根引导发束的发丝数，1～40）', num('setHairDensity', s.hairDensity, { min: 1, max: 40, step: 1 })));
-        grid.appendChild(settingField('发丝采样点数（4～64）', num('setHairPoints', s.hairPoints, { min: 4, max: 64, step: 1 })));
+        grid.appendChild(settingField('发丝采样点数（4～96，越大越顺滑）', num('setHairPoints', s.hairPoints, { min: 4, max: 96, step: 1 })));
         grid.appendChild(settingField('发丝宽度 mm（0 = 自动）', num('setHairWidth', s.hairWidth, { min: 0, max: 5, step: 0.05 })));
+        var smoothWrap = document.createElement('div');
+        smoothWrap.className = 'set-field';
+        smoothWrap.style.gridColumn = '1 / -1';
+        var smoothLab = document.createElement('label');
+        smoothLab.className = 'set-check';
+        smoothLab.appendChild(chk('setSmoothEdges', s.smoothEdges));
+        smoothLab.appendChild(document.createTextNode('曲面平滑（自动细分皮肤/衣物，减少低模轮廓折线）'));
+        smoothWrap.appendChild(smoothLab);
+        grid.appendChild(smoothWrap);
         grid.appendChild(settingField('无进度超时（秒，10～3600）', num('setIdleTimeout', s.convertIdleTimeoutSec, { min: 10, max: 3600, step: 10 })));
         grid.appendChild(settingField('最长时限（秒，30～7200）', num('setMaxTimeout', s.convertMaxTimeoutSec, { min: 30, max: 7200, step: 10 })));
         var chkWrap = document.createElement('div');
@@ -1120,6 +1129,7 @@
                 hairDensity: parseInt(fields.setHairDensity.value, 10),
                 hairPoints: parseInt(fields.setHairPoints.value, 10),
                 hairWidth: parseFloat(fields.setHairWidth.value),
+                smoothEdges: fields.setSmoothEdges.checked,
                 mirrorX: fields.setMirrorX.checked,
                 texFlip: fields.setTexFlip.checked,
                 convertIdleTimeoutSec: parseInt(fields.setIdleTimeout.value, 10),

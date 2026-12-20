@@ -197,15 +197,15 @@ def main():
     try:
         app.launch()
         st, h = app.req("/api/health")
-        assert st == 200 and h.get("stage") == "M3" and h.get("version") == "0.4.0-m3", h
-        print("PASS  health stage=M3 version=0.4.0-m3")
+        assert st == 200 and h.get("stage") == "M3" and h.get("version") == "0.4.1", h
+        print("PASS  health stage=M3 version=0.4.1")
 
         # ------------------------------------------------------- settings GET --
         st, s = app.req("/api/settings")
         assert st == 200, (st, s)
         cfg = s["settings"]
-        assert cfg["hairDensity"] == 10 and cfg["hairPoints"] == 16 and cfg["hairWidth"] == 0, cfg
-        assert cfg["mirrorX"] is True and cfg["texFlip"] is True, cfg
+        assert cfg["hairDensity"] == 10 and cfg["hairPoints"] == 48 and cfg["hairWidth"] == 0, cfg
+        assert cfg["mirrorX"] is True and cfg["texFlip"] is True and cfg["smoothEdges"] is True, cfg
         assert cfg["convertIdleTimeoutSec"] == 300 and cfg["convertMaxTimeoutSec"] == 900, cfg
         assert s["settingsPath"] == settings_file, s["settingsPath"]
         assert os.path.normcase(s["dataRoot"]) == os.path.normcase(data), (s["dataRoot"], data)
@@ -218,16 +218,18 @@ def main():
         # ------------------------------------------------ settings POST/validate --
         st, res = app.req("/api/settings", "POST", {
             "hairDensity": 6, "hairPoints": 12, "hairWidth": 0.6,
-            "mirrorX": False, "texFlip": True,
+            "mirrorX": False, "texFlip": True, "smoothEdges": False,
             "convertIdleTimeoutSec": 90, "convertMaxTimeoutSec": 240,
         })
         assert st == 200, (st, res)
         cfg2 = res["settings"]
         assert cfg2["hairDensity"] == 6 and cfg2["hairPoints"] == 12 and abs(cfg2["hairWidth"] - 0.6) < 1e-9, cfg2
-        assert cfg2["mirrorX"] is False and cfg2["convertIdleTimeoutSec"] == 90 and cfg2["convertMaxTimeoutSec"] == 240, cfg2
+        assert cfg2["mirrorX"] is False and cfg2["smoothEdges"] is False, cfg2
+        assert cfg2["convertIdleTimeoutSec"] == 90 and cfg2["convertMaxTimeoutSec"] == 240, cfg2
         assert os.path.isfile(settings_file), "settings file not written"
         disk = json.load(open(settings_file, encoding="utf-8"))
         assert disk["hairDensity"] == 6 and disk["hairPoints"] == 12 and disk["mirrorX"] is False, disk
+        assert disk["smoothEdges"] is False, disk
         for bad, frag in [
             ({"hairDensity": 99}, "hairDensity"),
             ({"hairPoints": 2}, "hairPoints"),
@@ -240,6 +242,7 @@ def main():
             ({"browserPath": os.path.join(fix, "nope.exe")}, "浏览器"),
             ({"hairDensity": "abc"}, "hairDensity"),
             ({"mirrorX": "yes"}, "mirrorX"),
+            ({"smoothEdges": "yes"}, "smoothEdges"),
         ]:
             st, err = app.req("/api/settings", "POST", bad)
             assert st == 400 and frag in (err or {}).get("error", ""), (bad, st, err)
@@ -247,7 +250,7 @@ def main():
         assert st == 400 and "JSON" in (err or {}).get("error", ""), (st, err)
         st, _ = app.req("/api/settings", "POST", {"hairDensity": 8}, token=False)
         assert st == 401, st
-        print("PASS  settings POST persists to disk, 11 invalid payloads -> 400, auth enforced")
+        print("PASS  settings POST persists to disk, 12 invalid payloads -> 400, auth enforced")
 
         # dataDir pending flag (does not move this session)
         alt = os.path.join(work, "altdata")
@@ -259,8 +262,8 @@ def main():
         # reset switches back to defaults for the real conversion
         st, res = app.req("/api/settings", "POST", {
             "dataDir": "", "pythonPath": "", "browserPath": "",
-            "hairDensity": 10, "hairPoints": 16, "hairWidth": 0,
-            "mirrorX": True, "texFlip": True,
+            "hairDensity": 10, "hairPoints": 48, "hairWidth": 0,
+            "mirrorX": True, "texFlip": True, "smoothEdges": True,
             "convertIdleTimeoutSec": 300, "convertMaxTimeoutSec": 900,
         })
         assert st == 200 and res["dataRootPending"] == "", res
