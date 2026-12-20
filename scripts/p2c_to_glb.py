@@ -598,6 +598,61 @@ def material_group_hint(name, shader='', hair=False):
     return '其他'
 
 
+# Eye catch-light shells (EyeReflection / Iris_Reflect ...) are black diffuse
+# layers whose only job is a boosted specular reflection. At full strength they
+# white out the eyes in a real-time viewer, so the converter marks the
+# strongest shell with a tuned baseline (4% opacity, glossy, 0.10x reflection).
+# The viewer applies these as the material's default and still lets the user
+# override or reset them.
+EYE_REFLECT_DEFAULTS = dict(opacity=0.04, roughness=0.21, metalness=0.0, reflect=0.1)
+EYE_REFLECT_MIN_SCORE = 3.0
+
+
+def _eye_reflect_score(m):
+    """How strongly a material looks like an eye reflection shell."""
+    sh = str(m.get('shader', ''))
+    if 'HairOpt' in sh or not ('Transparent' in sh or 'Glass' in sh):
+        return 0.0
+    fl = m.get('floats', {})
+    col = _vec4(m.get('vectors', {}), '_Color', (1.0, 1.0, 1.0, 1.0))
+    # Reflection shells carry no diffuse colour of their own.
+    if max(col[0], col[1], col[2]) > 0.05:
+        return 0.0
+    spec_int = max(0.0, float(fl.get('_SpecInt', 1.0)))
+    if 'Glass' in sh and 'Transparent' not in sh:
+        spec = _vec4(m.get('vectors', {}), '_SpecColor', (1.0, 1.0, 1.0, 1.0))
+        score = _luminance(spec[:3]) * spec_int
+    else:
+        ibl = max(0.0, min(1.0, float(fl.get('_IBLFilter', 0.0))))
+        score = spec_int * (1.0 + float(fl.get('_SpecOffset', 0.0))) * (1.0 + 2.0 * ibl)
+    if float(fl.get('_GlossOffset', 0.0)) >= 0.5:
+        score += 1.0
+    if float(fl.get('_SpecOffset', 0.0)) >= 0.5:
+        score += 1.0
+    if _tex_idx(m, '_BumpMap') >= 0:
+        score += 0.5
+    return score
+
+
+def find_eye_reflection_material(mats, used_order=None):
+    """Index of the eye reflection shell among used materials, or None."""
+    best, best_score = None, 0.0
+    for mi in (used_order if used_order is not None else range(len(mats))):
+        m = mats[mi]
+        name = m.get('name', '')
+        norm = re.sub(r'^m\d+_', '', name, flags=re.I)
+        if material_group_hint(name, m.get('shader', '')) != '五官':
+            continue
+        if not re.search(r'reflect', norm, flags=re.I):
+            continue
+        sc = _eye_reflect_score(m)
+        if sc > best_score:
+            best, best_score = mi, sc
+    if best is not None and best_score >= EYE_REFLECT_MIN_SCORE:
+        return best
+    return None
+
+
 def plan_material(m, store=None, hair_tint=None):
     """Decide glTF appearance for a snapshot material.
 
@@ -1464,15 +1519,16 @@ class GlbBuilder:
         self._image_keys[key] = ti
         return ti
 
-    def material(self, name, plan, color_tex_idx, normal_tex_idx, group=None):
+    def material(self, name, plan, color_tex_idx, normal_tex_idx, group=None, defaults=None):
         metallic = float(plan.get('metallic', 0.0))
         spec = plan.get('specular')
         spec_key = None
         if spec:
             spec_key = (round(spec['factor'], 4), tuple(round(c, 4) for c in spec['color']))
+        def_key = tuple(sorted(defaults.items())) if defaults else None
         key = (name, plan['alpha_mode'], round(plan['cutoff'], 3), tuple(round(c, 4) for c in plan['color']),
                round(plan['roughness'], 3), round(metallic, 3), spec_key, plan['double_sided'],
-               color_tex_idx, normal_tex_idx, group)
+               color_tex_idx, normal_tex_idx, group, def_key)
         if key in self._mat_keys:
             return self._mat_keys[key]
         pbr = dict(baseColorFactor=[round(c, 5) for c in plan['color']],
@@ -1480,8 +1536,13 @@ class GlbBuilder:
         if color_tex_idx is not None:
             pbr['baseColorTexture'] = dict(index=color_tex_idx)
         mat = dict(name=name[:64], pbrMetallicRoughness=pbr, doubleSided=bool(plan['double_sided']))
+        extras = {}
         if group:
-            mat['extras'] = {'group': group}
+            extras['group'] = group
+        if defaults:
+            extras['mbDefaults'] = dict(defaults)
+        if extras:
+            mat['extras'] = extras
         if plan['alpha_mode'] != 'OPAQUE':
             mat['alphaMode'] = plan['alpha_mode']
             if plan['alpha_mode'] == 'MASK':
@@ -1582,6 +1643,11 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         if 0 <= mi < len(mats) and mi not in seen_mi:
             seen_mi.add(mi)
             used_order.append(mi)
+    eye_refl_mi = find_eye_reflection_material(mats, used_order)
+    if eye_refl_mi is not None:
+        log('眼睛反射材质: %s，默认外观 不透明度 %.0f%% / 粗糙度 %.2f / 反光 %.2f×' % (
+            mats[eye_refl_mi]['name'], EYE_REFLECT_DEFAULTS['opacity'] * 100,
+            EYE_REFLECT_DEFAULTS['roughness'], EYE_REFLECT_DEFAULTS['reflect']))
     # Scalar hair colour (linear) used to tint painted scalp caps, whose
     # snapshot _Color is black/transparent because VaM supplies the colour
     # from the hair particles.
@@ -1785,7 +1851,8 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
                 tick('GLB 贴图')
         gname = 'm%02d_%s' % (mi, base.safe_name(m['name'], 'mat'))
         grp = material_group_hint(m.get('name', ''), m.get('shader', ''))
-        gm = gb.material(gname, plan, ct, ntex, group=grp)
+        defs = EYE_REFLECT_DEFAULTS if mi == eye_refl_mi else None
+        gm = gb.material(gname, plan, ct, ntex, group=grp, defaults=defs)
         mat_idx_cache[mi] = gm
         return gm
 

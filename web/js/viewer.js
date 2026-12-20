@@ -515,6 +515,19 @@
         skinNames[base] || /(^|[_\-])(skin|body)([_\-]|$)/.test(n)) return '皮肤';
     return '其他';
   }
+  // Convert-time baseline written by the converter into glTF material extras
+  // (extras.mbDefaults), e.g. the tuned look of eye reflection shells. It is
+  // the value shown and restored when the user has no override of their own.
+  function lookDefaultsOf(m) {
+    var d = m && m.userData && m.userData.mbDefaults;
+    if (!d || typeof d !== 'object') return null;
+    var out = {};
+    if (typeof d.opacity === 'number') out.opacity = clamp(d.opacity, 0, 1);
+    if (typeof d.roughness === 'number') out.roughness = clamp(d.roughness, 0, 1);
+    if (typeof d.metalness === 'number') out.metalness = clamp(d.metalness, 0, 1);
+    if (typeof d.reflect === 'number') out.reflect = clamp(d.reflect, 0, 4);
+    return Object.keys(out).length ? out : null;
+  }
   function captureMaterialBase(root) {
     matBase = {};
     matUsers = {};
@@ -526,12 +539,15 @@
       mats.forEach(function (m) {
         if (!m || !m.name) return;
         if (!matBase[m.name]) {
+          var def = lookDefaultsOf(m);
           matBase[m.name] = {
             transparent: !!m.transparent,
-            opacity: typeof m.opacity === 'number' ? m.opacity : 1,
+            opacity: def && typeof def.opacity === 'number' ? def.opacity : (typeof m.opacity === 'number' ? m.opacity : 1),
             depthWrite: m.depthWrite !== false,
-            roughness: typeof m.roughness === 'number' ? m.roughness : 1,
-            metalness: typeof m.metalness === 'number' ? m.metalness : 0,
+            roughness: def && typeof def.roughness === 'number' ? def.roughness : (typeof m.roughness === 'number' ? m.roughness : 1),
+            metalness: def && typeof def.metalness === 'number' ? def.metalness : (typeof m.metalness === 'number' ? m.metalness : 0),
+            reflect: def && typeof def.reflect === 'number' ? def.reflect : 1,
+            defaultOpacity: !!(def && typeof def.opacity === 'number'),
             specularIntensity: typeof m.specularIntensity === 'number' ? m.specularIntensity : 1
           };
         }
@@ -587,7 +603,10 @@
   }
   function syncReflectOverlay(u, m, base, reflect, opacity, opOvr) {
     var factor = 0;
-    if (opOvr !== null && !/^hair/i.test(m.name || '')) factor = overlayFactorFor(opacity);
+    // Translucent models whose translucency comes from a convert-time default
+    // (eye reflection shells) get the same additive reflection shell as those
+    // the user lowered by hand.
+    if ((opOvr !== null || base.defaultOpacity) && !/^hair/i.test(m.name || '')) factor = overlayFactorFor(opacity);
     u.reflect = reflect;
     u.factor = factor;
     if (factor > 0.0001) {
@@ -623,7 +642,8 @@
     m.depthWrite = transparent ? false : base.depthWrite;
     m.roughness = ov && typeof ov.roughness === 'number' ? clamp(ov.roughness, 0, 1) : base.roughness;
     m.metalness = ov && typeof ov.metalness === 'number' ? clamp(ov.metalness, 0, 1) : base.metalness;
-    var reflect = ov && typeof ov.reflect === 'number' ? clamp(ov.reflect, 0, 4) : 1;
+    var reflect = ov && typeof ov.reflect === 'number' ? clamp(ov.reflect, 0, 4)
+      : (typeof base.reflect === 'number' ? base.reflect : 1);
     if (!m.userData) m.userData = {};
     m.userData.__mbReflect = reflect;
     if ('envMapIntensity' in m) m.envMapIntensity = envIntensity * reflect;
@@ -748,7 +768,7 @@
     }
     function baseOf(e) {
       return matBase[e.name] || {
-        opacity: 1, roughness: 1, metalness: 0, transparent: false,
+        opacity: 1, roughness: 1, metalness: 0, reflect: 1, transparent: false,
         depthWrite: true, specularIntensity: 1
       };
     }
@@ -768,7 +788,8 @@
         opacity: ov && typeof ov.opacity === 'number' ? ov.opacity : b.opacity,
         roughness: ov && typeof ov.roughness === 'number' ? ov.roughness : b.roughness,
         metalness: ov && typeof ov.metalness === 'number' ? ov.metalness : b.metalness,
-        reflect: ov && typeof ov.reflect === 'number' ? ov.reflect : 1,
+        reflect: ov && typeof ov.reflect === 'number' ? ov.reflect
+          : (typeof b.reflect === 'number' ? b.reflect : 1),
         root: ov && typeof ov.root === 'number' ? ov.root : 0,
         mid: ov && typeof ov.mid === 'number' ? ov.mid : 0,
         tip: ov && typeof ov.tip === 'number' ? ov.tip : 0
@@ -791,7 +812,8 @@
       var me = parseFloat(ctl.metalness.rg.value);
       if (Math.abs(me - b.metalness) > 0.0051) { ov.metalness = Math.round(me * 1000) / 1000; has = true; }
       var re = parseFloat(ctl.reflect.rg.value);
-      if (Math.abs(re - 1) > 0.0251) { ov.reflect = Math.round(re * 1000) / 1000; has = true; }
+      var bReflect = typeof b.reflect === 'number' ? b.reflect : 1;
+      if (Math.abs(re - bReflect) > 0.0051) { ov.reflect = Math.round(re * 1000) / 1000; has = true; }
       ['root', 'mid', 'tip'].forEach(function (k) {
         if (!ctl[k]) return;
         var hv = parseFloat(ctl[k].rg.value);
@@ -882,7 +904,7 @@
       addEdRow('不透明度', 'opacity', 0, 1, 0.01);
       addEdRow('粗糙度', 'roughness', 0, 1, 0.01);
       addEdRow('金属度', 'metalness', 0, 1, 0.01);
-      addEdRow('反光强度', 'reflect', 0, 4, 0.05).title = '反光强度（独立于不透明度）';
+      addEdRow('反光强度', 'reflect', 0, 4, 0.01).title = '反光强度（独立于不透明度，步进 0.01）';
       if (hairMorphMeshes[e.name]) {
         addEdRow('发根', 'root', -1, 1, 0.05).title = '负值扩散 / 正值收拢';
         addEdRow('发中', 'mid', -1, 1, 0.05).title = '负值扩散 / 正值收拢';
@@ -975,7 +997,10 @@
       if (k === 'opacity') return ov && typeof ov.opacity === 'number' ? ov.opacity : b.opacity;
       if (k === 'roughness') return ov && typeof ov.roughness === 'number' ? ov.roughness : b.roughness;
       if (k === 'metalness') return ov && typeof ov.metalness === 'number' ? ov.metalness : b.metalness;
-      if (k === 'reflect') return ov && typeof ov.reflect === 'number' ? ov.reflect : 1;
+      if (k === 'reflect') {
+        if (ov && typeof ov.reflect === 'number') return ov.reflect;
+        return typeof b.reflect === 'number' ? b.reflect : 1;
+      }
       return ov && typeof ov[k] === 'number' ? ov[k] : 0;
     }
     function applyEntryOverrides(e) {
@@ -990,7 +1015,9 @@
       var old = matOverrideOf(e.name);
       if (old) Object.keys(old).forEach(function (kk) { ov[kk] = old[kk]; });
       if (k === 'reflect') {
-        if (Math.abs(v - 1) <= 0.0051) delete ov.reflect;
+        var bReflect = baseOf(e).reflect;
+        if (typeof bReflect !== 'number') bReflect = 1;
+        if (Math.abs(v - bReflect) <= 0.0051) delete ov.reflect;
         else ov.reflect = Math.round(v * 1000) / 1000;
       } else if (k === 'root' || k === 'mid' || k === 'tip') {
         if (Math.abs(v) <= 0.0051) delete ov[k];
@@ -1015,7 +1042,7 @@
         ['opacity', '不透明度', 0, 1, 0.01],
         ['roughness', '粗糙度', 0, 1, 0.01],
         ['metalness', '金属度', 0, 1, 0.01],
-        ['reflect', '反光强度', 0, 4, 0.05]
+        ['reflect', '反光强度', 0, 4, 0.01]
       ];
       if (hasHair) {
         defs.push(['root', '发根', -1, 1, 0.05]);
