@@ -1299,6 +1299,11 @@
       });
       input.addEventListener('blur', function () { finish(true); });
     }
+    function moveSbGhost(ev) {
+      if (!sbDrag || !sbDrag.ghost) return;
+      sbDrag.ghost.style.transform = 'translate(' + (ev.clientX - sbDrag.offX) + 'px,' +
+        (ev.clientY - sbDrag.offY) + 'px) scale(1.06)';
+    }
     function onSbPointerMove(ev) {
       if (!sbDrag) return;
       var dx = ev.clientX - sbDrag.x;
@@ -1309,7 +1314,19 @@
         sbDrag.item.classList.add('sb-dragging');
         sbSuppressClick = true;
         try { sbDrag.item.setPointerCapture(ev.pointerId); } catch (err) { /* ignore */ }
+        // Floating copy of the chip that follows the cursor while dragging.
+        var rect = sbDrag.item.getBoundingClientRect();
+        sbDrag.offX = sbDrag.x - rect.left;
+        sbDrag.offY = sbDrag.y - rect.top;
+        var ghost = sbDrag.item.cloneNode(true);
+        ghost.className = 'sb-item sb-ghost';
+        ghost.removeAttribute('data-idx');
+        ghost.style.width = rect.width + 'px';
+        ghost.style.height = rect.height + 'px';
+        document.body.appendChild(ghost);
+        sbDrag.ghost = ghost;
       }
+      moveSbGhost(ev);
       var el = document.elementFromPoint(ev.clientX, ev.clientY);
       var over = el && el.closest ? el.closest('#sbChips .sb-item.sb-saved') : null;
       if (!over || over === sbDrag.item) return;
@@ -1326,6 +1343,7 @@
       sbDrag = null;
       if (!d) return;
       d.item.classList.remove('sb-dragging');
+      if (d.ghost && d.ghost.parentNode) d.ghost.parentNode.removeChild(d.ghost);
       if (!d.moved) return;
       var box = $('sbChips');
       var arr = matStates();

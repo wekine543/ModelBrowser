@@ -262,8 +262,17 @@
   .sb-item.active { background: rgba(63, 120, 230, .36); border-color: rgba(110, 160, 250, .8); }
   .sb-item.sb-saved { user-select: none; -webkit-user-select: none; touch-action: none; }
   .sb-item.sb-saved button.sb-chip { cursor: grab; }
-  .sb-item.sb-dragging { opacity: .72; cursor: grabbing; border-color: rgba(120, 160, 240, .9); box-shadow: 0 4px 12px rgba(0, 0, 0, .45); }
+  .sb-item.sb-dragging { opacity: .3; border-style: dashed; border-color: rgba(120, 160, 240, .75); }
   .sb-item.sb-dragging button.sb-chip { cursor: grabbing; }
+  .sb-item.sb-ghost {
+    position: fixed; left: 0; top: 0; z-index: 9999; margin: 0; box-sizing: border-box;
+    pointer-events: none; opacity: .95; cursor: grabbing; transition: none;
+    background: rgba(45, 82, 152, .94); border-style: solid; border-color: rgba(150, 190, 255, .95);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, .55), 0 0 0 1px rgba(140, 180, 255, .3);
+    display: inline-flex; align-items: center;
+  }
+  .sb-item.sb-ghost button.sb-chip, .sb-item.sb-ghost .sb-x { cursor: grabbing; }
+  .sb-item.sb-ghost button.sb-chip { color: #fff; }
   .sb-item input.sb-rename {
     width: 92px; min-width: 48px; border: 0; outline: 0; margin: 0; border-radius: 999px 0 0 999px;
     background: rgba(8, 12, 20, .62); color: #fff; font-size: 11.5px; font-family: inherit; padding: 4px 4px 4px 9px;
