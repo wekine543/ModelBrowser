@@ -1141,6 +1141,60 @@
         sec2.appendChild(grid2);
         body.appendChild(sec2);
 
+        var secBg = document.createElement('div');
+        secBg.className = 'set-sec';
+        var tBg = document.createElement('div');
+        tBg.className = 'set-sec-title';
+        tBg.textContent = '查看页';
+        secBg.appendChild(tBg);
+        var gridBg = document.createElement('div');
+        gridBg.className = 'set-grid';
+        (function () {
+          var wrap = document.createElement('div');
+          wrap.className = 'set-bg';
+          var pick = document.createElement('input');
+          pick.type = 'color';
+          pick.id = 'setBgColor';
+          pick.className = 'set-color';
+          var initHex = /^#[0-9a-fA-F]{6}$/.test(s.viewerBackground || '') ? String(s.viewerBackground).toLowerCase() : '';
+          pick.value = initHex || '#1b2029';
+          pick.dataset.gradient = initHex ? '' : '1';
+          var valTxt = document.createElement('span');
+          valTxt.className = 'set-bg-val';
+          var clr = document.createElement('button');
+          clr.type = 'button';
+          clr.className = 'set-bg-clr';
+          clr.textContent = '使用内置渐变';
+          clr.title = '不指定颜色，恢复查看页默认的深色渐变背景';
+          function syncBg() {
+            var grad = pick.dataset.gradient === '1';
+            valTxt.textContent = grad ? '内置深色渐变（默认）' : pick.value;
+            clr.disabled = grad;
+          }
+          pick.addEventListener('input', function () {
+            pick.dataset.gradient = '';
+            syncBg();
+          });
+          clr.addEventListener('click', function () {
+            pick.dataset.gradient = '1';
+            syncBg();
+          });
+          wrap.appendChild(pick);
+          wrap.appendChild(valTxt);
+          wrap.appendChild(clr);
+          fields.setBgColor = pick;
+          fields.__syncBg = syncBg;
+          syncBg();
+          gridBg.appendChild(settingField('查看页默认背景色', wrap, true));
+        })();
+        var hintBg = document.createElement('div');
+        hintBg.className = 'set-hint';
+        hintBg.style.gridColumn = '1 / -1';
+        hintBg.textContent = '没有单独设置背景色的模型都使用这个默认值；每个模型可在查看页右侧「光照 / 材质」面板里单独设置背景色，并随时「跟随默认」。';
+        gridBg.appendChild(hintBg);
+        secBg.appendChild(gridBg);
+        body.appendChild(secBg);
+
         var sec3 = document.createElement('div');
         sec3.className = 'set-sec';
         var t3 = document.createElement('div');
@@ -1170,6 +1224,10 @@
           if (!el) continue;
           if (el.type === 'checkbox') el.checked = defaults[k];
           else el.value = String(defaults[k]);
+        }
+        if (fields.setBgColor) {
+          fields.setBgColor.dataset.gradient = '1';
+          if (fields.__syncBg) fields.__syncBg();
         }
       }
 
@@ -1204,7 +1262,9 @@
                 mirrorX: fields.setMirrorX.checked,
                 texFlip: fields.setTexFlip.checked,
                 convertIdleTimeoutSec: parseInt(fields.setIdleTimeout.value, 10),
-                convertMaxTimeoutSec: parseInt(fields.setMaxTimeout.value, 10)
+                convertMaxTimeoutSec: parseInt(fields.setMaxTimeout.value, 10),
+                viewerBackground: fields.setBgColor && fields.setBgColor.dataset.gradient !== '1'
+                  ? String(fields.setBgColor.value || '').toLowerCase() : ''
               };
               if (isNaN(payload.hairDensity) || isNaN(payload.hairPoints) || isNaN(payload.maxTexSize) ||
                   isNaN(payload.convertIdleTimeoutSec) || isNaN(payload.convertMaxTimeoutSec)) {

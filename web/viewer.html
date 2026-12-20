@@ -114,6 +114,14 @@
   .lt-row input[type=color]::-webkit-color-swatch-wrapper { padding: 0; }
   .lt-row input[type=color]::-webkit-color-swatch { border: 0; border-radius: 3px; }
   .lt-sp { flex: 0 0 22px; }
+  .lt-bg-row { margin-top: 2px; }
+  .lt-bg-row .lt-val { flex: 0 1 auto; min-width: 26px; max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lt-bg-row button {
+    flex: 0 0 auto; border: 0; border-radius: 5px; background: rgba(255, 255, 255, .08);
+    color: #d3deee; font-size: 10.5px; padding: 2px 6px; cursor: pointer;
+  }
+  .lt-bg-row button:hover { background: rgba(120, 150, 210, .32); }
+  .lt-bg-row button[hidden] { display: none; }
   .lt-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
   .lt-actions button {
     border: 0; border-radius: 6px; background: rgba(255, 255, 255, .08);
@@ -319,6 +327,12 @@
         <span id="ltSource" class="src-pill builtin">内置默认</span>
       </div>
       <div id="ltRows"></div>
+      <div class="lt-row lt-bg-row" id="ltBgRow">
+        <span class="lt-name">背景色</span>
+        <input type="color" id="ltBgColor" title="查看页背景色（自动保存到本模型）">
+        <span class="lt-val" id="ltBgVal">默认</span>
+        <button type="button" id="ltBgReset" hidden title="清除本模型背景色，改用默认背景">跟随默认</button>
+      </div>
       <div class="lt-actions">
         <button id="ltReset" type="button" title="恢复内置默认数值（需保存才会持久化）">重置</button>
         <button id="btnSaveModel" type="button" class="pri" title="保存为本模型的独立光照配置">保存为此模型</button>

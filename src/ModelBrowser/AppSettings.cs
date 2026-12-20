@@ -19,6 +19,8 @@ public sealed class AppSettings
     public bool TexFlip { get; set; } = true;
     public int ConvertIdleTimeoutSec { get; set; } = 300;
     public int ConvertMaxTimeoutSec { get; set; } = 900;
+    /// <summary>Default viewer background "#rrggbb"; empty = built-in dark gradient.</summary>
+    public string ViewerBackground { get; set; } = "";
 
     public AppSettings Clone() => (AppSettings)MemberwiseClone();
 }
@@ -88,6 +90,9 @@ public static class AppSettingsStore
         if (s.ConvertMaxTimeoutSec <= 0) s.ConvertMaxTimeoutSec = 900;
         s.ConvertMaxTimeoutSec = Math.Clamp(s.ConvertMaxTimeoutSec, 30, 7200);
         if (s.ConvertMaxTimeoutSec < s.ConvertIdleTimeoutSec) s.ConvertMaxTimeoutSec = s.ConvertIdleTimeoutSec;
+        var bg = (s.ViewerBackground ?? "").Trim();
+        s.ViewerBackground = System.Text.RegularExpressions.Regex.IsMatch(bg, "^#[0-9a-fA-F]{6}$")
+            ? bg.ToLowerInvariant() : "";
         return s;
     }
 

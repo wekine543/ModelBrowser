@@ -22,6 +22,7 @@ public sealed class LocalServer : IAsyncDisposable
     private readonly HashSet<string> _allowedHosts;
     private readonly LibraryStore _library;
     private readonly LightingStore _lighting;
+    private readonly BackgroundStore _background;
     private readonly MaterialStore _materials;
     private readonly ImportService _import;
     private readonly object _logLock = new();
@@ -47,6 +48,7 @@ public sealed class LocalServer : IAsyncDisposable
         };
         _library = new LibraryStore(_dataRoot, msg => ServerLog("LIB " + msg));
         _lighting = new LightingStore(_dataRoot, msg => ServerLog("LIGHT " + msg));
+        _background = new BackgroundStore(_dataRoot, msg => ServerLog("BG " + msg));
         _materials = new MaterialStore(_dataRoot, msg => ServerLog("MAT " + msg));
         _import = new ImportService(_dataRoot, _library, () => BaseUrl, Token, msg => ServerLog("IMPORT " + msg));
     }
@@ -223,6 +225,7 @@ public sealed class LocalServer : IAsyncDisposable
                               " hairDensity=" + candidate.HairDensity + " hairPoints=" + candidate.HairPoints +
                               " hairWidth=" + candidate.HairWidth + " maxTex=" + candidate.MaxTexSize + " smooth=" + candidate.SmoothEdges + " mirror=" + candidate.MirrorX + " flip=" + candidate.TexFlip +
                               " idle=" + candidate.ConvertIdleTimeoutSec + " max=" + candidate.ConvertMaxTimeoutSec +
+                              " bg=" + candidate.ViewerBackground +
                               " dataDir=" + candidate.DataDir);
                     await WriteJsonAsync(res, 200, BuildSettingsResponse());
                     return;
@@ -378,6 +381,31 @@ public sealed class LocalServer : IAsyncDisposable
                     {
                         if (_library.GetSummary(id) == null) { await NotFoundModelAsync(res); return; }
                         await WriteJsonAsync(res, 200, _lighting.ClearModel(id));
+                        return;
+                    }
+                    await MethodNotAllowedAsync(res);
+                    return;
+                }
+
+                if (seg.Length == 4 && seg[3] == "background")
+                {
+                    if (method == "GET")
+                    {
+                        if (_library.GetSummary(id) == null) { await NotFoundModelAsync(res); return; }
+                        await WriteJsonAsync(res, 200, _background.Resolve(id));
+                        return;
+                    }
+                    if (method == "PUT")
+                    {
+                        if (_library.GetSummary(id) == null) { await NotFoundModelAsync(res); return; }
+                        var body = await ReadBodyAsync(req);
+                        await WriteJsonAsync(res, 200, _background.SaveModel(id, body));
+                        return;
+                    }
+                    if (method == "DELETE")
+                    {
+                        if (_library.GetSummary(id) == null) { await NotFoundModelAsync(res); return; }
+                        await WriteJsonAsync(res, 200, _background.ClearModel(id));
                         return;
                     }
                     await MethodNotAllowedAsync(res);
@@ -681,6 +709,14 @@ public sealed class LocalServer : IAsyncDisposable
                 case "convertMaxTimeoutSec":
                     target.ConvertMaxTimeoutSec = RequireInt(v, "convertMaxTimeoutSec", 30, 7200);
                     break;
+                case "viewerBackground":
+                {
+                    var s = RequireString(v, "viewerBackground").Trim();
+                    if (s.Length > 0 && !System.Text.RegularExpressions.Regex.IsMatch(s, "^#[0-9a-fA-F]{6}$"))
+                        throw new ArgumentException("默认背景色需为 #rrggbb，留空表示使用内置渐变");
+                    target.ViewerBackground = s.ToLowerInvariant();
+                    break;
+                }
                 default:
                     break; // ignore unknown fields for forward compatibility
             }

@@ -354,6 +354,37 @@
     el.className = 'src-pill ' + (src || 'builtin');
   }
 
+  // ---- viewer background colour (model > machine default > builtin gradient)
+  var bgState = { color: null, source: 'builtin', defaultColor: '' };
+  var BG_HEX_RX = /^#[0-9a-f]{6}$/;
+  function applyViewerBackground(hex) {
+    var h = typeof hex === 'string' && BG_HEX_RX.test(hex.toLowerCase()) ? hex.toLowerCase() : '';
+    document.documentElement.style.background = h;
+    document.body.style.background = h;
+  }
+  function syncBgControls() {
+    var col = $('ltBgColor'), val = $('ltBgVal'), rst = $('ltBgReset');
+    if (!col) return;
+    col.value = bgState.color || bgState.defaultColor || '#1c2230';
+    if (val) {
+      val.textContent = bgState.source === 'model' ? bgState.color
+        : (bgState.source === 'default' ? '默认 ' + bgState.defaultColor : '内置渐变');
+      val.title = '当前背景：' + val.textContent;
+    }
+    if (rst) rst.hidden = bgState.source !== 'model';
+  }
+  function applyBackgroundState(res) {
+    var c = res && typeof res.color === 'string' ? res.color.toLowerCase() : '';
+    var d = res && typeof res.defaultColor === 'string' ? res.defaultColor.toLowerCase() : '';
+    bgState = {
+      color: BG_HEX_RX.test(c) ? c : null,
+      source: (res && res.source) || 'builtin',
+      defaultColor: BG_HEX_RX.test(d) ? d : ''
+    };
+    applyViewerBackground(bgState.color);
+    if (!isThumb) syncBgControls();
+  }
+
   function applyConfig(cfg) {
     applying = true;
     try {
@@ -459,6 +490,35 @@
         setStatus('已清除模型专属配置，当前使用' + (res.source === 'global' ? '全局默认' : '内置默认'), 'ok');
       });
     }));
+
+    if ($('ltBgColor')) {
+      $('ltBgColor').addEventListener('input', function () {
+        var v = String(this.value || '').toLowerCase();
+        if (BG_HEX_RX.test(v)) applyViewerBackground(v);
+      });
+      $('ltBgColor').addEventListener('change', function () {
+        var v = String(this.value || '').toLowerCase();
+        if (!BG_HEX_RX.test(v)) return;
+        api('/api/models/' + encodeURIComponent(modelId) + '/background', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ color: v })
+        }).then(function (res) {
+          applyBackgroundState(res);
+          setStatus('已保存本模型背景色', 'ok');
+        }).catch(function (e) {
+          setStatus('背景色保存失败：' + (e && e.message ? e.message : e), 'err');
+        });
+      });
+      $('ltBgReset').addEventListener('click', function () {
+        api('/api/models/' + encodeURIComponent(modelId) + '/background', { method: 'DELETE' }).then(function (res) {
+          applyBackgroundState(res);
+          setStatus('已跟随默认背景色', 'ok');
+        }).catch(function (e) {
+          setStatus('恢复默认背景色失败：' + (e && e.message ? e.message : e), 'err');
+        });
+      });
+    }
 
     $('mpToggle').addEventListener('click', function () {
       var collapsed = $('matPanel').classList.toggle('collapsed');
@@ -1920,9 +1980,11 @@
     // model-specific > global default > builtin, plus saved material overrides.
     Promise.all([
       api('/api/models/' + encodeURIComponent(modelId) + '/lighting').catch(function () { return null; }),
-      api('/api/models/' + encodeURIComponent(modelId) + '/materials').catch(function () { return null; })
+      api('/api/models/' + encodeURIComponent(modelId) + '/materials').catch(function () { return null; }),
+      api('/api/models/' + encodeURIComponent(modelId) + '/background').catch(function () { return null; })
     ]).then(function (arr) {
       if (arr[0]) applyLightingState(arr[0]); else applyConfig(BUILTIN);
+      if (arr[2]) applyBackgroundState(arr[2]);
       if (arr[1] && arr[1].overrides && typeof arr[1].overrides === 'object') matOvr = arr[1];
       applyAllOverrides(model);
       lightingReady = true;
@@ -1939,6 +2001,9 @@
       showErr('载入模型信息失败：' + (e && e.message ? e.message : e));
       applyConfig(BUILTIN);
     });
+    api('/api/models/' + encodeURIComponent(modelId) + '/background').then(function (res) {
+      if (res) applyBackgroundState(res);
+    }).catch(function () { /* keep builtin gradient */ });
     api('/api/models/' + encodeURIComponent(modelId) + '/materials').then(function (res) {
       if (res && res.overrides && typeof res.overrides === 'object') {
         matOvr = { version: 1, overrides: res.overrides };
