@@ -698,12 +698,89 @@
     };
     refreshCount();
     renderStateBar();
+    matPanelApi = {
+      hideMaterial: function (mat) {
+        for (var i = 0; i < entries.length; i++) {
+          var e = entries[i];
+          if (e.mat !== mat) continue;
+          if (e.mat.visible === false) return '';
+          e.mat.visible = false;
+          e._cb.checked = false;
+          e._row.classList.add('off');
+          refreshCount();
+          persistHidden();
+          renderStateBar();
+          return e.short;
+        }
+        return '';
+      }
+    };
   }
 
   // ---- camera / model -----------------------------------------------------
   var home = { pos: new THREE.Vector3(), target: new THREE.Vector3() };
   var modelLoaded = false;
   var summaryInfo = null;
+  var matPanelApi = null;
+  var raycaster = new THREE.Raycaster();
+  var pointerNdc = new THREE.Vector2();
+  var rightDown = null;
+  var rightMoved = false;
+  var toastTimer = 0;
+
+  function showToast(msg) {
+    var el = $('viewToast');
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.hidden = true; toastTimer = 0; }, 2200);
+  }
+
+  // Right-click without dragging hides the material under the cursor.
+  renderer.domElement.addEventListener('pointerdown', function (e) {
+    if (e.button === 2) {
+      rightDown = { x: e.clientX, y: e.clientY };
+      rightMoved = false;
+    }
+  });
+  window.addEventListener('pointermove', function (e) {
+    if (rightDown && (e.buttons & 2) &&
+        (Math.abs(e.clientX - rightDown.x) > 4 || Math.abs(e.clientY - rightDown.y) > 4)) {
+      rightMoved = true;
+    }
+  });
+  renderer.domElement.addEventListener('contextmenu', function (e) {
+    e.preventDefault();
+    var dragged = rightMoved || (rightDown && (Math.abs(e.clientX - rightDown.x) > 4 ||
+                                              Math.abs(e.clientY - rightDown.y) > 4));
+    rightDown = null;
+    rightMoved = false;
+    if (dragged || isThumb || !model || !modelLoaded || !matPanelApi) return;
+    var rect = renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(pointerNdc, camera);
+    var hits = raycaster.intersectObject(model, true);
+    for (var i = 0; i < hits.length; i++) {
+      var o = hits[i].object;
+      if (!o.isMesh || !o.material) continue;
+      var mats = Array.isArray(o.material) ? o.material : [o.material];
+      var mat = null;
+      if (Array.isArray(o.material) && hits[i].face && typeof hits[i].face.materialIndex === 'number') {
+        mat = mats[hits[i].face.materialIndex] || null;
+      } else {
+        for (var j = 0; j < mats.length; j++) {
+          if (mats[j] && mats[j].visible !== false) { mat = mats[j]; break; }
+        }
+      }
+      if (!mat || mat.visible === false) continue;
+      var hiddenName = matPanelApi.hideMaterial(mat);
+      if (hiddenName) showToast('已隐藏：' + hiddenName + '（右侧面板可重新勾选）');
+      break;
+    }
+  });
 
   function resetView() {
     if (!modelLoaded) return;

@@ -45,6 +45,14 @@
     z-index: 30; word-break: break-word;
   }
   #err.show { display: block; }
+  #viewToast {
+    position: fixed; left: 50%; bottom: 42px; transform: translateX(-50%); z-index: 8;
+    padding: 6px 12px; border-radius: 8px; font-size: 12px; color: #e8f0ff;
+    background: rgba(15, 19, 27, .88); border: 1px solid rgba(140, 165, 205, .28);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, .4); pointer-events: none; white-space: nowrap;
+  }
+  #viewToast[hidden] { display: none; }
+  body.thumb #viewToast { display: none !important; }
 
   /* --------------------------------------------------------- side panel -- */
   #matPanel {
@@ -215,7 +223,7 @@
     <div class="meta" id="hudMeta"></div>
   </div>
 </div>
-<div id="hint">左键旋转 · 滚轮缩放 · 右键平移 · 双击复位 · R 复位 · A 自动旋转 · Esc 返回模型库</div>
+<div id="hint">左键旋转 · 滚轮缩放 · 右键拖动平移 · 右键单击材质隐藏 · 双击复位 · R 复位 · A 自动旋转 · Esc 返回模型库</div>
 
 <aside id="matPanel">
   <div class="mp-head"><b>光照 / 材质</b><button id="mpToggle" type="button" title="折叠 / 展开">−</button></div>
@@ -261,6 +269,7 @@
   <div id="sbChips"></div>
 </div>
 
+<div id="viewToast" hidden></div>
 <div id="err"></div>
 <script src="/js/viewer.js"></script>
 </body>
