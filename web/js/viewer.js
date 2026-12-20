@@ -217,7 +217,10 @@
       model.traverse(function (o) {
         if (!o.isMesh) return;
         var ms = Array.isArray(o.material) ? o.material : [o.material];
-        ms.forEach(function (m) { if (m && 'envMapIntensity' in m) m.envMapIntensity = envIntensity; });
+        ms.forEach(function (m) {
+          if (m && 'envMapIntensity' in m)
+            m.envMapIntensity = envIntensity * ((m.userData && m.userData.__mbReflect) || 1);
+        });
       });
     }
   }
@@ -461,6 +464,95 @@
     });
   }
 
+  // ---- per-material look overrides (saved with the model on disk) ---------
+  // Opacity / roughness / metalness / reflection strength, keyed by material
+  // name and stored in models/<id>/materials.json by the local server.
+  var matOvr = { version: 1, overrides: {} };
+  var matBase = {};
+  var matPanelEntries = null;
+  var matSaveTimer = 0;
+  var matSaveSeq = 0;
+
+  function matOverrideOf(name) {
+    return (matOvr.overrides && matOvr.overrides[name]) || null;
+  }
+  function captureMaterialBase(root) {
+    root.traverse(function (o) {
+      if (!o.isMesh || !o.material) return;
+      var mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach(function (m) {
+        if (!m || !m.name || matBase[m.name]) return;
+        matBase[m.name] = {
+          transparent: !!m.transparent,
+          opacity: typeof m.opacity === 'number' ? m.opacity : 1,
+          depthWrite: m.depthWrite !== false,
+          roughness: typeof m.roughness === 'number' ? m.roughness : 1,
+          metalness: typeof m.metalness === 'number' ? m.metalness : 0,
+          specularIntensity: typeof m.specularIntensity === 'number' ? m.specularIntensity : 1
+        };
+      });
+    });
+  }
+  function applyOverrideToMat(m) {
+    if (!m || !m.name) return;
+    var base = matBase[m.name];
+    if (!base) return;
+    var ov = matOverrideOf(m.name);
+    var opacity = ov && typeof ov.opacity === 'number' ? clamp(ov.opacity, 0, 1) : base.opacity;
+    var transparent = base.transparent || opacity < 0.999;
+    m.opacity = opacity;
+    if (!!m.transparent !== transparent) { m.transparent = transparent; m.needsUpdate = true; }
+    m.depthWrite = transparent ? false : base.depthWrite;
+    m.roughness = ov && typeof ov.roughness === 'number' ? clamp(ov.roughness, 0, 1) : base.roughness;
+    m.metalness = ov && typeof ov.metalness === 'number' ? clamp(ov.metalness, 0, 1) : base.metalness;
+    var reflect = ov && typeof ov.reflect === 'number' ? clamp(ov.reflect, 0, 4) : 1;
+    if (!m.userData) m.userData = {};
+    m.userData.__mbReflect = reflect;
+    if ('envMapIntensity' in m) m.envMapIntensity = envIntensity * reflect;
+    if ('specularIntensity' in m) m.specularIntensity = base.specularIntensity * reflect;
+  }
+  function applyAllOverrides(root) {
+    if (!root) return;
+    root.traverse(function (o) {
+      if (!o.isMesh || !o.material) return;
+      var mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach(applyOverrideToMat);
+    });
+  }
+  function setMatEdStatus(e, msg, kind) {
+    if (!e || !e._status) return;
+    e._status.textContent = msg || '';
+    e._status.className = kind || '';
+  }
+  function flushMatSave() {
+    matSaveTimer = 0;
+    var seq = ++matSaveSeq;
+    var payload = JSON.stringify({ version: 1, overrides: matOvr.overrides || {} });
+    api('/api/models/' + encodeURIComponent(modelId) + '/materials', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload
+    }).then(function (res) {
+      if (res && res.overrides && typeof res.overrides === 'object') matOvr.overrides = res.overrides;
+      if (seq === matSaveSeq && matPanelEntries) {
+        matPanelEntries.forEach(function (e) { setMatEdStatus(e, '已保存', 'ok'); });
+      }
+    }).catch(function (err) {
+      if (seq === matSaveSeq && matPanelEntries) {
+        matPanelEntries.forEach(function (e) {
+          setMatEdStatus(e, '保存失败：' + (err && err.message ? err.message : err), 'err');
+        });
+      }
+    });
+  }
+  function scheduleMatSave() {
+    if (matPanelEntries) {
+      matPanelEntries.forEach(function (e) { if (e._ed && !e._ed.hidden) setMatEdStatus(e, '保存中…', ''); });
+    }
+    if (matSaveTimer) clearTimeout(matSaveTimer);
+    matSaveTimer = setTimeout(flushMatSave, 450);
+  }
+
   // ---- material visibility panel (localStorage per model) -----------------
   function buildMaterialPanel(root, matKey) {
     var list = $('mpList');
@@ -500,10 +592,53 @@
       else delete viewerCfg.hidden[matKey];
       scheduleSave();
     }
+    function baseOf(e) {
+      return matBase[e.name] || {
+        opacity: 1, roughness: 1, metalness: 0, transparent: false,
+        depthWrite: true, specularIntensity: 1
+      };
+    }
+    function edFmt(k, v) {
+      if (k === 'opacity') return Math.round(v * 100) + '%';
+      if (k === 'reflect') return v.toFixed(2) + '×';
+      return v.toFixed(2);
+    }
+    function syncEditor(e) {
+      if (!e._ed) return;
+      var b = baseOf(e), ov = matOverrideOf(e.name);
+      var vals = {
+        opacity: ov && typeof ov.opacity === 'number' ? ov.opacity : b.opacity,
+        roughness: ov && typeof ov.roughness === 'number' ? ov.roughness : b.roughness,
+        metalness: ov && typeof ov.metalness === 'number' ? ov.metalness : b.metalness,
+        reflect: ov && typeof ov.reflect === 'number' ? ov.reflect : 1
+      };
+      Object.keys(vals).forEach(function (k) {
+        var c = e._ctl[k];
+        var v = clamp(vals[k], 0, c.max);
+        c.rg.value = String(v);
+        c.val.textContent = edFmt(k, v);
+      });
+      if (e._mod) e._mod.hidden = !ov;
+    }
+    function readEditorOverride(e) {
+      var b = baseOf(e), ctl = e._ctl, has = false, ov = {};
+      var op = parseFloat(ctl.opacity.rg.value);
+      if (Math.abs(op - b.opacity) > 0.0051) { ov.opacity = Math.round(op * 1000) / 1000; has = true; }
+      var ro = parseFloat(ctl.roughness.rg.value);
+      if (Math.abs(ro - b.roughness) > 0.0051) { ov.roughness = Math.round(ro * 1000) / 1000; has = true; }
+      var me = parseFloat(ctl.metalness.rg.value);
+      if (Math.abs(me - b.metalness) > 0.0051) { ov.metalness = Math.round(me * 1000) / 1000; has = true; }
+      var re = parseFloat(ctl.reflect.rg.value);
+      if (Math.abs(re - 1) > 0.0251) { ov.reflect = Math.round(re * 1000) / 1000; has = true; }
+      return has ? ov : null;
+    }
+
     entries.forEach(function (e) {
       var vis = hiddenNames.indexOf(e.name) < 0;
       e.mat.visible = vis;
-      var row = document.createElement('label');
+      var item = document.createElement('div');
+      item.className = 'mp-item';
+      var row = document.createElement('div');
       row.className = 'mp-row' + (vis ? '' : ' off');
       row.title = e.name + ' · ' + e.tris.toLocaleString() + ' 三角面';
       var cb = document.createElement('input');
@@ -518,7 +653,50 @@
       var tr = document.createElement('span');
       tr.className = 'mp-tri';
       tr.textContent = e.tris >= 1000 ? Math.round(e.tris / 1000) + 'k' : String(e.tris);
+      var mod = document.createElement('span');
+      mod.className = 'mp-mod';
+      mod.title = '已调整反光 / 透明度';
+      mod.hidden = !matOverrideOf(e.name);
+      var adj = document.createElement('button');
+      adj.type = 'button';
+      adj.className = 'mp-adjust';
+      adj.textContent = '调';
+      adj.title = '调整该材质的反光与透明度';
       row.appendChild(cb); row.appendChild(sw); row.appendChild(nm); row.appendChild(tr);
+      row.appendChild(mod); row.appendChild(adj);
+      item.appendChild(row);
+
+      var ed = document.createElement('div');
+      ed.className = 'mp-ed';
+      ed.hidden = true;
+      var ctl = {};
+      function addEdRow(label, key, min, max, step) {
+        var r = document.createElement('div');
+        r.className = 'mp-ed-row';
+        var lb = document.createElement('span');
+        lb.textContent = label;
+        var rg = document.createElement('input');
+        rg.type = 'range'; rg.min = String(min); rg.max = String(max); rg.step = String(step);
+        var val = document.createElement('b');
+        r.appendChild(lb); r.appendChild(rg); r.appendChild(val);
+        ed.appendChild(r);
+        ctl[key] = { rg: rg, val: val, max: max };
+      }
+      addEdRow('不透明度', 'opacity', 0, 1, 0.01);
+      addEdRow('粗糙度', 'roughness', 0, 1, 0.01);
+      addEdRow('金属度', 'metalness', 0, 1, 0.01);
+      addEdRow('反光强度', 'reflect', 0, 4, 0.05);
+      var foot = document.createElement('div');
+      foot.className = 'mp-ed-foot';
+      var rst = document.createElement('button');
+      rst.type = 'button';
+      rst.textContent = '恢复默认';
+      rst.title = '清除该材质的调整，恢复转换时的原始表现';
+      var status = document.createElement('span');
+      foot.appendChild(rst); foot.appendChild(status);
+      ed.appendChild(foot);
+      item.appendChild(ed);
+
       cb.addEventListener('change', function () {
         e.mat.visible = cb.checked;
         row.classList.toggle('off', !cb.checked);
@@ -526,9 +704,73 @@
         persistHidden();
         renderStateBar();
       });
-      e._cb = cb; e._row = row;
-      list.appendChild(row);
+      row.addEventListener('click', function (ev) {
+        if (ev.target === adj || ev.target === cb) return;
+        cb.checked = !cb.checked;
+        cb.dispatchEvent(new Event('change'));
+      });
+      function openEditor(force) {
+        var open = force ? true : ed.hidden;
+        entries.forEach(function (x) {
+          if (x !== e) {
+            x._ed.hidden = true;
+            x._row.classList.remove('open', 'sel');
+          }
+        });
+        ed.hidden = !open;
+        row.classList.toggle('open', open);
+        row.classList.toggle('sel', open);
+        if (open) {
+          setMatEdStatus(e, '', '');
+          syncEditor(e);
+          try { item.scrollIntoView({ block: 'nearest' }); } catch (err) { /* ignore */ }
+        }
+      }
+      adj.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        openEditor(false);
+      });
+      e._openEditor = function () { openEditor(true); };
+      rst.addEventListener('click', function () {
+        if (matOvr.overrides) delete matOvr.overrides[e.name];
+        applyOverrideToMat(e.mat);
+        syncEditor(e);
+        setMatEdStatus(e, '已恢复默认', 'ok');
+        scheduleMatSave();
+      });
+      ['opacity', 'roughness', 'metalness', 'reflect'].forEach(function (k) {
+        ctl[k].rg.addEventListener('input', function () {
+          var ov = readEditorOverride(e);
+          if (!matOvr.overrides || typeof matOvr.overrides !== 'object') matOvr.overrides = {};
+          if (ov) matOvr.overrides[e.name] = ov;
+          else delete matOvr.overrides[e.name];
+          applyOverrideToMat(e.mat);
+          var c = ctl[k];
+          var v = parseFloat(c.rg.value);
+          c.val.textContent = edFmt(k, v);
+          e._mod.hidden = !matOverrideOf(e.name);
+          scheduleMatSave();
+        });
+      });
+
+      e._cb = cb; e._row = row; e._ed = ed; e._ctl = ctl; e._status = status;
+      e._mod = mod; e._item = item;
+      syncEditor(e);
+      list.appendChild(item);
     });
+    matPanelEntries = entries;
+    if ($('mpResetMats')) {
+      $('mpResetMats').addEventListener('click', function () {
+        matOvr.overrides = {};
+        applyAllOverrides(root);
+        entries.forEach(function (e) {
+          syncEditor(e);
+          if (e._ed && !e._ed.hidden) setMatEdStatus(e, '已恢复默认', 'ok');
+        });
+        scheduleMatSave();
+        showToast('已重置本模型全部材质的反光 / 透明度调整');
+      });
+    }
     function setAll(v) {
       entries.forEach(function (e) {
         e.mat.visible = v;
@@ -693,12 +935,30 @@
       var q = $('mpSearch').value.trim().toLowerCase();
       entries.forEach(function (e) {
         var hit = !q || e.short.toLowerCase().indexOf(q) >= 0 || e.name.toLowerCase().indexOf(q) >= 0;
-        e._row.style.display = hit ? '' : 'none';
+        e._item.style.display = hit ? '' : 'none';
       });
     };
     refreshCount();
     renderStateBar();
     matPanelApi = {
+      sync: function () { entries.forEach(syncEditor); },
+      openMaterial: function (mat) {
+        for (var i = 0; i < entries.length; i++) {
+          if (entries[i].mat !== mat) continue;
+          var panel = $('matPanel');
+          if (panel && panel.classList.contains('collapsed')) {
+            panel.classList.remove('collapsed');
+            $('mpToggle').textContent = '−';
+            viewerCfg.collapsed = false;
+            scheduleSave();
+          }
+          var q = $('mpSearch');
+          if (q && q.value.trim()) { q.value = ''; q.oninput(); }
+          entries[i]._openEditor();
+          return entries[i].short;
+        }
+        return '';
+      },
       hideMaterial: function (mat) {
         for (var i = 0; i < entries.length; i++) {
           var e = entries[i];
@@ -726,6 +986,8 @@
   var pointerNdc = new THREE.Vector2();
   var rightDown = null;
   var rightMoved = false;
+  var leftDown = null;
+  var leftMoved = false;
   var toastTimer = 0;
 
   function showToast(msg) {
@@ -737,30 +999,11 @@
     toastTimer = setTimeout(function () { el.hidden = true; toastTimer = 0; }, 2200);
   }
 
-  // Right-click without dragging hides the material under the cursor.
-  renderer.domElement.addEventListener('pointerdown', function (e) {
-    if (e.button === 2) {
-      rightDown = { x: e.clientX, y: e.clientY };
-      rightMoved = false;
-    }
-  });
-  window.addEventListener('pointermove', function (e) {
-    if (rightDown && (e.buttons & 2) &&
-        (Math.abs(e.clientX - rightDown.x) > 4 || Math.abs(e.clientY - rightDown.y) > 4)) {
-      rightMoved = true;
-    }
-  });
-  renderer.domElement.addEventListener('contextmenu', function (e) {
-    e.preventDefault();
-    var dragged = rightMoved || (rightDown && (Math.abs(e.clientX - rightDown.x) > 4 ||
-                                              Math.abs(e.clientY - rightDown.y) > 4));
-    rightDown = null;
-    rightMoved = false;
-    if (dragged || isThumb || !model || !modelLoaded || !matPanelApi) return;
+  function materialAt(clientX, clientY) {
     var rect = renderer.domElement.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    if (!rect.width || !rect.height) return null;
+    pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     raycaster.setFromCamera(pointerNdc, camera);
     var hits = raycaster.intersectObject(model, true);
     for (var i = 0; i < hits.length; i++) {
@@ -775,11 +1018,53 @@
           if (mats[j] && mats[j].visible !== false) { mat = mats[j]; break; }
         }
       }
-      if (!mat || mat.visible === false) continue;
-      var hiddenName = matPanelApi.hideMaterial(mat);
-      if (hiddenName) showToast('已隐藏：' + hiddenName + '（右侧面板可重新勾选）');
-      break;
+      if (mat && mat.visible !== false) return mat;
     }
+    return null;
+  }
+
+  // Left-click without dragging opens that material's editor in the panel.
+  renderer.domElement.addEventListener('pointerdown', function (e) {
+    if (e.button === 0) {
+      leftDown = { x: e.clientX, y: e.clientY };
+      leftMoved = false;
+    } else if (e.button === 2) {
+      rightDown = { x: e.clientX, y: e.clientY };
+      rightMoved = false;
+    }
+  });
+  window.addEventListener('pointermove', function (e) {
+    var dx = 0, dy = 0;
+    if (rightDown) { dx = Math.abs(e.clientX - rightDown.x); dy = Math.abs(e.clientY - rightDown.y); }
+    else if (leftDown) { dx = Math.abs(e.clientX - leftDown.x); dy = Math.abs(e.clientY - leftDown.y); }
+    if (rightDown && (e.buttons & 2) && (dx > 4 || dy > 4)) rightMoved = true;
+    if (leftDown && (e.buttons & 1) && (dx > 4 || dy > 4)) leftMoved = true;
+  });
+  window.addEventListener('pointerup', function (e) {
+    if (e.button !== 0 || !leftDown) return;
+    var dragged = leftMoved || Math.abs(e.clientX - leftDown.x) > 4 || Math.abs(e.clientY - leftDown.y) > 4;
+    leftDown = null;
+    leftMoved = false;
+    if (dragged || isThumb || !model || !modelLoaded || !matPanelApi) return;
+    if (e.target !== renderer.domElement) return;
+    var mat = materialAt(e.clientX, e.clientY);
+    if (!mat) return;
+    var picked = matPanelApi.openMaterial(mat);
+    if (picked) showToast('已选中材质：' + picked + '（右侧可调整反光与透明度）');
+  });
+
+  // Right-click without dragging hides the material under the cursor.
+  renderer.domElement.addEventListener('contextmenu', function (e) {
+    e.preventDefault();
+    var dragged = rightMoved || (rightDown && (Math.abs(e.clientX - rightDown.x) > 4 ||
+                                              Math.abs(e.clientY - rightDown.y) > 4));
+    rightDown = null;
+    rightMoved = false;
+    if (dragged || isThumb || !model || !modelLoaded || !matPanelApi) return;
+    var mat = materialAt(e.clientX, e.clientY);
+    if (!mat) return;
+    var hiddenName = matPanelApi.hideMaterial(mat);
+    if (hiddenName) showToast('已隐藏：' + hiddenName + '（右侧面板可重新勾选）');
   });
 
   function resetView() {
@@ -832,6 +1117,8 @@
         m.needsUpdate = true;
       });
     });
+    captureMaterialBase(model);
+    applyAllOverrides(model);
     scene.add(model);
 
     if (!isThumb) {
@@ -928,12 +1215,14 @@
   // ---- boot ---------------------------------------------------------------
   if (isThumb) {
     // Thumbnails follow the same lighting priority as the viewer:
-    // model-specific > global default > builtin.
-    api('/api/models/' + encodeURIComponent(modelId) + '/lighting').then(function (res) {
-      applyLightingState(res);
-      lightingReady = true;
-    }).catch(function () {
-      applyConfig(BUILTIN);
+    // model-specific > global default > builtin, plus saved material overrides.
+    Promise.all([
+      api('/api/models/' + encodeURIComponent(modelId) + '/lighting').catch(function () { return null; }),
+      api('/api/models/' + encodeURIComponent(modelId) + '/materials').catch(function () { return null; })
+    ]).then(function (arr) {
+      if (arr[0]) applyLightingState(arr[0]); else applyConfig(BUILTIN);
+      if (arr[1] && arr[1].overrides && typeof arr[1].overrides === 'object') matOvr = arr[1];
+      applyAllOverrides(model);
       lightingReady = true;
     });
   } else {
@@ -948,6 +1237,13 @@
       showErr('载入模型信息失败：' + (e && e.message ? e.message : e));
       applyConfig(BUILTIN);
     });
+    api('/api/models/' + encodeURIComponent(modelId) + '/materials').then(function (res) {
+      if (res && res.overrides && typeof res.overrides === 'object') {
+        matOvr = { version: 1, overrides: res.overrides };
+      }
+      applyAllOverrides(model);
+      if (matPanelApi && matPanelApi.sync) matPanelApi.sync();
+    }).catch(function () { /* keep converted defaults */ });
   }
   loadModel();
 })();

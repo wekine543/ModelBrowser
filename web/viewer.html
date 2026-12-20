@@ -135,6 +135,7 @@
     border-radius: 5px; cursor: pointer;
   }
   .mp-row:hover { background: rgba(120, 150, 210, .14); }
+  .mp-row.sel { background: rgba(63, 120, 230, .22); box-shadow: inset 2px 0 0 #6fa0f5; }
   .mp-row.off { opacity: .42; }
   .mp-row input { margin: 0; accent-color: #4a86ee; cursor: pointer; }
   .mp-sw {
@@ -143,6 +144,37 @@
   }
   .mp-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mp-tri { flex: 0 0 auto; color: #8d99ad; font-size: 11px; }
+  .mp-item { display: flex; flex-direction: column; }
+  .mp-mod {
+    flex: 0 0 auto; width: 5px; height: 5px; border-radius: 50%;
+    background: #6fa0f5; box-shadow: 0 0 4px rgba(111, 160, 245, .8);
+  }
+  .mp-mod[hidden] { display: none; }
+  .mp-adjust {
+    flex: 0 0 auto; border: 0; border-radius: 4px; padding: 1px 5px; cursor: pointer;
+    background: rgba(255, 255, 255, .07); color: #a9b6cb; font-size: 10.5px; line-height: 15px;
+  }
+  .mp-adjust:hover { background: rgba(120, 150, 210, .3); color: #e8ecf2; }
+  .mp-row.open .mp-adjust { background: rgba(63, 120, 230, .4); color: #fff; }
+  .mp-ed {
+    margin: 4px 4px 6px 22px; padding: 6px 8px; border-radius: 6px;
+    background: rgba(255, 255, 255, .045); border: 1px solid rgba(140, 165, 205, .16);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .mp-ed[hidden] { display: none; }
+  .mp-ed-row { display: flex; align-items: center; gap: 6px; height: 18px; }
+  .mp-ed-row span { flex: 0 0 44px; font-size: 10.8px; color: #aab6c8; }
+  .mp-ed-row input[type=range] { flex: 1 1 auto; min-width: 0; height: 12px; margin: 0; accent-color: #6fa0f5; cursor: pointer; }
+  .mp-ed-row b { flex: 0 0 34px; text-align: right; font-weight: 400; font-size: 10.2px; color: #8d99ad; font-variant-numeric: tabular-nums; }
+  .mp-ed-foot { display: flex; align-items: center; gap: 6px; margin-top: 1px; }
+  .mp-ed-foot button {
+    border: 0; border-radius: 5px; background: rgba(255, 255, 255, .09);
+    color: #d6dfee; font-size: 10.5px; padding: 3px 7px; cursor: pointer;
+  }
+  .mp-ed-foot button:hover { background: rgba(120, 150, 210, .28); }
+  .mp-ed-foot span { margin-left: auto; font-size: 10.2px; color: #8d99ad; }
+  .mp-ed-foot span.ok { color: #7fdcae; }
+  .mp-ed-foot span.err { color: #f39898; }
   .mp-foot { display: flex; align-items: center; gap: 6px; padding-top: 2px; }
   .mp-foot button {
     border: 0; border-radius: 6px; background: rgba(255, 255, 255, .09);
@@ -223,7 +255,7 @@
     <div class="meta" id="hudMeta"></div>
   </div>
 </div>
-<div id="hint">左键旋转 · 滚轮缩放 · 右键拖动平移 · 右键单击材质隐藏 · 双击复位 · R 复位 · A 自动旋转 · Esc 返回模型库</div>
+<div id="hint">左键拖动旋转 · 左键单击材质编辑 · 滚轮缩放 · 右键拖动平移 · 右键单击材质隐藏 · 双击复位 · R 复位 · A 自动旋转 · Esc 返回模型库</div>
 
 <aside id="matPanel">
   <div class="mp-head"><b>光照 / 材质</b><button id="mpToggle" type="button" title="折叠 / 展开">−</button></div>
@@ -252,6 +284,7 @@
     </div>
     <div class="mp-save-row">
       <button id="mpSaveState" type="button" title="把当前已勾选的材质保存为一个显示状态">保存当前状态</button>
+      <button id="mpResetMats" type="button" title="清除本模型所有材质的反光/透明调整，恢复转换时的原始表现">重置材质调整</button>
     </div>
     <div id="mpStateForm" class="mp-state-form" hidden>
       <div class="row">

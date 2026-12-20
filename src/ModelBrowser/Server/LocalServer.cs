@@ -22,6 +22,7 @@ public sealed class LocalServer : IAsyncDisposable
     private readonly HashSet<string> _allowedHosts;
     private readonly LibraryStore _library;
     private readonly LightingStore _lighting;
+    private readonly MaterialStore _materials;
     private readonly ImportService _import;
     private readonly object _logLock = new();
 
@@ -46,6 +47,7 @@ public sealed class LocalServer : IAsyncDisposable
         };
         _library = new LibraryStore(_dataRoot, msg => ServerLog("LIB " + msg));
         _lighting = new LightingStore(_dataRoot, msg => ServerLog("LIGHT " + msg));
+        _materials = new MaterialStore(_dataRoot, msg => ServerLog("MAT " + msg));
         _import = new ImportService(_dataRoot, _library, () => BaseUrl, Token, msg => ServerLog("IMPORT " + msg));
     }
 
@@ -376,6 +378,31 @@ public sealed class LocalServer : IAsyncDisposable
                     {
                         if (_library.GetSummary(id) == null) { await NotFoundModelAsync(res); return; }
                         await WriteJsonAsync(res, 200, _lighting.ClearModel(id));
+                        return;
+                    }
+                    await MethodNotAllowedAsync(res);
+                    return;
+                }
+
+                if (seg.Length == 4 && seg[3] == "materials")
+                {
+                    if (method == "GET")
+                    {
+                        if (_library.GetSummary(id) == null) { await NotFoundModelAsync(res); return; }
+                        await WriteJsonAsync(res, 200, _materials.Get(id));
+                        return;
+                    }
+                    if (method == "PUT")
+                    {
+                        if (_library.GetSummary(id) == null) { await NotFoundModelAsync(res); return; }
+                        var body = await ReadBodyAsync(req);
+                        await WriteJsonAsync(res, 200, _materials.Save(id, body));
+                        return;
+                    }
+                    if (method == "DELETE")
+                    {
+                        if (_library.GetSummary(id) == null) { await NotFoundModelAsync(res); return; }
+                        await WriteJsonAsync(res, 200, _materials.Clear(id));
                         return;
                     }
                     await MethodNotAllowedAsync(res);
