@@ -42,7 +42,11 @@
     });
   }
 
-  // ---- local UI state: hidden materials + panel fold (per browser) --------
+  // ---- viewer UI state: hidden materials, saved visibility states, panel fold
+  // Stored next to the model on disk (models/<id>/viewer.json) because the
+  // page origin (127.0.0.1:<random port>) changes on every launch, so browser
+  // localStorage would lose the states on restart. localStorage stays as an
+  // in-run cache / fallback when the server cannot be reached.
   var UI_KEY = 'mb_viewer_cfg_v1';
   var viewerCfg = { hidden: {}, collapsed: false, states: {} };
   try {
@@ -54,13 +58,32 @@
     }
   } catch (e) { /* storage blocked */ }
   var saveTimer = 0;
+  function flushViewerCfg() {
+    saveTimer = 0;
+    try { localStorage.setItem(UI_KEY, JSON.stringify(viewerCfg)); } catch (e) { /* ignore */ }
+    if (isThumb) return;
+    var payload = {
+      hidden: (viewerCfg.hidden && viewerCfg.hidden[modelId]) || [],
+      states: (viewerCfg.states && viewerCfg.states[modelId]) || [],
+      collapsed: !!viewerCfg.collapsed
+    };
+    api('/api/models/' + encodeURIComponent(modelId) + '/viewer-state', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      keepalive: true
+    }).catch(function () { /* keep the localStorage copy */ });
+  }
   function scheduleSave() {
     if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(function () {
-      saveTimer = 0;
-      try { localStorage.setItem(UI_KEY, JSON.stringify(viewerCfg)); } catch (e) { /* ignore */ }
-    }, 150);
+    saveTimer = setTimeout(flushViewerCfg, 250);
   }
+  window.addEventListener('pagehide', function () {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      flushViewerCfg();
+    }
+  });
 
   // ---- renderer / scene ---------------------------------------------------
   var renderer;
@@ -1946,6 +1969,22 @@
   var thumbFrames = 0;
   var lightingReady = false;
   var lastTickMs = 0;
+  // Load saved viewer state before the model so the material panel is built
+  // with the right hidden set, saved states and collapsed flag on first paint.
+  var viewerCfgReady = Promise.resolve();
+  if (!isThumb) {
+    viewerCfgReady = api('/api/models/' + encodeURIComponent(modelId) + '/viewer-state').then(function (st) {
+      if (!st || typeof st !== 'object') return;
+      if (!viewerCfg.hidden || typeof viewerCfg.hidden !== 'object') viewerCfg.hidden = {};
+      if (!viewerCfg.states || typeof viewerCfg.states !== 'object') viewerCfg.states = {};
+      if (Array.isArray(st.hidden)) {
+        if (st.hidden.length) viewerCfg.hidden[modelId] = st.hidden;
+        else delete viewerCfg.hidden[modelId];
+      }
+      if (Array.isArray(st.states)) viewerCfg.states[modelId] = st.states;
+      viewerCfg.collapsed = !!st.collapsed;
+    }).catch(function () { /* fall back to the localStorage copy */ });
+  }
   function tick() {
     if (isThumb) {
       // Stop drawing once the thumbnail frames are ready.
@@ -2013,5 +2052,5 @@
       else if (matPanelApi && matPanelApi.sync) matPanelApi.sync();
     }).catch(function () { /* keep converted defaults */ });
   }
-  loadModel();
+  viewerCfgReady.then(loadModel);
 })();
