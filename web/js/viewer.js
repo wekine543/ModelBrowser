@@ -44,11 +44,12 @@
 
   // ---- local UI state: hidden materials + panel fold (per browser) --------
   var UI_KEY = 'mb_viewer_cfg_v1';
-  var viewerCfg = { hidden: {}, collapsed: false };
+  var viewerCfg = { hidden: {}, collapsed: false, states: {} };
   try {
     var savedUi = JSON.parse(localStorage.getItem(UI_KEY) || 'null');
     if (savedUi && typeof savedUi === 'object') {
       if (savedUi.hidden && typeof savedUi.hidden === 'object') viewerCfg.hidden = savedUi.hidden;
+      if (savedUi.states && typeof savedUi.states === 'object') viewerCfg.states = savedUi.states;
       viewerCfg.collapsed = !!savedUi.collapsed;
     }
   } catch (e) { /* storage blocked */ }
@@ -523,6 +524,7 @@
         row.classList.toggle('off', !cb.checked);
         refreshCount();
         persistHidden();
+        renderStateBar();
       });
       e._cb = cb; e._row = row;
       list.appendChild(row);
@@ -535,7 +537,155 @@
       });
       refreshCount();
       persistHidden();
+      renderStateBar();
     }
+
+    // ---- saved visibility states (per model, localStorage) -----------------
+    function matStates() {
+      if (!viewerCfg.states || typeof viewerCfg.states !== 'object') viewerCfg.states = {};
+      var arr = viewerCfg.states[matKey];
+      if (!Array.isArray(arr)) { arr = []; viewerCfg.states[matKey] = arr; }
+      return arr;
+    }
+    function visibleNamesNow() {
+      var out = [];
+      entries.forEach(function (e) { if (e.mat.visible !== false) out.push(e.name); });
+      return out;
+    }
+    function stateMatches(st) {
+      var want = {};
+      (st.visible || []).forEach(function (n) { want[n] = true; });
+      for (var i = 0; i < entries.length; i++) {
+        if ((entries[i].mat.visible !== false) !== !!want[entries[i].name]) return false;
+      }
+      return true;
+    }
+    function applyVisibleNames(names) {
+      var want = {};
+      (names || []).forEach(function (n) { want[n] = true; });
+      entries.forEach(function (e) {
+        var vis = !!want[e.name];
+        e.mat.visible = vis;
+        e._cb.checked = vis;
+        e._row.classList.toggle('off', !vis);
+      });
+      refreshCount();
+      persistHidden();
+      renderStateBar();
+    }
+    function renderStateBar() {
+      var box = $('sbChips');
+      if (!box) return;
+      box.innerHTML = '';
+      var allOn = entries.every(function (e) { return e.mat.visible !== false; });
+      var allItem = document.createElement('span');
+      allItem.className = 'sb-item' + (allOn ? ' active' : '');
+      var allBtn = document.createElement('button');
+      allBtn.type = 'button';
+      allBtn.className = 'sb-chip';
+      allBtn.textContent = '全部';
+      allBtn.title = '显示全部材质';
+      allBtn.addEventListener('click', function () { setAll(true); });
+      allItem.appendChild(allBtn);
+      box.appendChild(allItem);
+      var arr = matStates();
+      arr.forEach(function (st, idx) {
+        var active = stateMatches(st);
+        var item = document.createElement('span');
+        item.className = 'sb-item' + (active ? ' active' : '');
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'sb-chip';
+        btn.textContent = st.name || ('状态 ' + (idx + 1));
+        btn.title = '只显示该状态保存的材质（' + ((st.visible && st.visible.length) || 0) + ' 项）';
+        btn.addEventListener('click', function () { applyVisibleNames(st.visible || []); });
+        var x = document.createElement('button');
+        x.type = 'button';
+        x.className = 'sb-x';
+        x.textContent = '×';
+        x.title = '删除该状态';
+        x.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          var cur = matStates();
+          var at = cur.indexOf(st);
+          if (at >= 0) cur.splice(at, 1);
+          scheduleSave();
+          renderStateBar();
+        });
+        item.appendChild(btn);
+        item.appendChild(x);
+        box.appendChild(item);
+      });
+      var bar = $('stateBar');
+      if (bar) bar.hidden = false;
+    }
+    var stateForm = $('mpStateForm');
+    var stateName = $('mpStateName');
+    var stateErr = $('mpStateErr');
+    function setStateErr(msg) {
+      stateErr.className = 'mp-state-err';
+      stateErr.textContent = msg || '';
+    }
+    function openStateForm() {
+      if (!stateForm) return;
+      stateForm.hidden = false;
+      setStateErr('');
+      stateName.value = '状态 ' + (matStates().length + 1);
+      stateName.focus();
+      stateName.select();
+    }
+    function closeStateForm() {
+      if (!stateForm) return;
+      stateForm.hidden = true;
+      setStateErr('');
+    }
+    function commitState() {
+      var name = (stateName.value || '').trim();
+      if (!name) {
+        setStateErr('请输入状态名称');
+        stateName.focus();
+        return;
+      }
+      var vis = visibleNamesNow();
+      if (!vis.length) {
+        setStateErr('当前没有勾选任何材质');
+        return;
+      }
+      var arr = matStates();
+      var hit = null;
+      for (var i = 0; i < arr.length; i++) {
+        if (arr[i].name === name) { hit = arr[i]; break; }
+      }
+      if (hit) {
+        hit.visible = vis;
+      } else {
+        if (arr.length >= 20) {
+          setStateErr('最多保存 20 个状态，请先删除不用的状态');
+          return;
+        }
+        arr.push({ name: name, visible: vis });
+      }
+      scheduleSave();
+      closeStateForm();
+      renderStateBar();
+    }
+    if ($('mpSaveState')) {
+      $('mpSaveState').addEventListener('click', function () {
+        if (stateForm && !stateForm.hidden) stateName.focus();
+        else openStateForm();
+      });
+    }
+    if ($('mpStateOk')) $('mpStateOk').addEventListener('click', commitState);
+    if ($('mpStateCancel')) $('mpStateCancel').addEventListener('click', closeStateForm);
+    if (stateName) {
+      stateName.addEventListener('input', function () { setStateErr(''); });
+      stateName.addEventListener('keydown', function (ev) {
+        ev.stopPropagation();
+        if (ev.key === 'Enter') { ev.preventDefault(); commitState(); }
+        else if (ev.key === 'Escape') { ev.preventDefault(); closeStateForm(); }
+      });
+    }
+
     $('mpAll').onclick = function () { setAll(true); };
     $('mpNone').onclick = function () { setAll(false); };
     $('mpSearch').value = '';
@@ -547,6 +697,7 @@
       });
     };
     refreshCount();
+    renderStateBar();
   }
 
   // ---- camera / model -----------------------------------------------------

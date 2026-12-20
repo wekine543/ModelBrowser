@@ -142,10 +142,64 @@
   }
   .mp-foot button:hover { background: rgba(120, 150, 210, .28); }
   #mpCount { margin-left: auto; color: #93a0b5; font-size: 11px; }
+  .mp-save-row { display: flex; gap: 6px; padding-top: 2px; }
+  .mp-save-row button {
+    flex: 1 1 auto; border: 1px solid rgba(110, 160, 250, .34); border-radius: 6px;
+    background: rgba(70, 120, 230, .2); color: #bcd6ff; padding: 4px 9px;
+    font-size: 11.5px; cursor: pointer;
+  }
+  .mp-save-row button:hover { background: rgba(90, 140, 240, .34); }
+  .mp-state-form { display: flex; flex-direction: column; gap: 5px; padding-top: 2px; }
+  .mp-state-form[hidden] { display: none; }
+  .mp-state-form .row { display: flex; gap: 5px; align-items: center; }
+  .mp-state-form input {
+    flex: 1 1 auto; min-width: 0; background: rgba(255, 255, 255, .07);
+    border: 1px solid rgba(140, 165, 205, .28); border-radius: 6px; color: #e8ecf2;
+    padding: 4px 7px; font-size: 12px; outline: none; user-select: text;
+  }
+  .mp-state-form input:focus { border-color: #5b8fe8; }
+  .mp-state-form button {
+    flex: 0 0 auto; border: 0; border-radius: 6px; padding: 4px 8px; font-size: 11.5px; cursor: pointer;
+    background: rgba(255, 255, 255, .1); color: #d6dfee;
+  }
+  .mp-state-form button.pri { background: #3f78e6; color: #fff; }
+  .mp-state-form button:hover { filter: brightness(1.12); }
+  .mp-state-err { min-height: 13px; font-size: 10.5px; color: #f39898; }
+  .mp-state-err.ok { color: #7fdcae; }
+
+  /* ----------------------------------------------------- state switch bar -- */
+  #stateBar {
+    position: fixed; left: 50%; top: 14px; transform: translateX(-50%); z-index: 7;
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap; justify-content: center;
+    max-width: min(56vw, 720px); padding: 5px 8px; border-radius: 10px;
+    background: rgba(15, 19, 27, .78); border: 1px solid rgba(140, 165, 205, .2);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, .35);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    font-size: 12px; color: #dfe6f2;
+  }
+  #stateBar[hidden] { display: none; }
+  #stateBar .sb-label { color: #93a0b5; font-size: 11px; white-space: nowrap; }
+  #sbChips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; justify-content: center; }
+  .sb-item {
+    display: inline-flex; align-items: center; border-radius: 999px; overflow: hidden;
+    border: 1px solid rgba(140, 165, 205, .28); background: rgba(255, 255, 255, .05);
+    transition: background .15s, border-color .15s;
+  }
+  .sb-item:hover { border-color: rgba(120, 160, 240, .55); }
+  .sb-item.active { background: rgba(63, 120, 230, .36); border-color: rgba(110, 160, 250, .8); }
+  .sb-item button {
+    border: 0; background: none; color: #d6dfee; cursor: pointer; font-size: 11.5px;
+    padding: 4px 4px 4px 9px; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .sb-item.active button.sb-chip { color: #fff; }
+  .sb-item .sb-x {
+    padding: 4px 8px 4px 4px; color: #8d99ad; font-size: 13px; line-height: 1;
+  }
+  .sb-item .sb-x:hover { color: #ffb3b3; }
 
   /* ------------------------------------------------------ thumbnail mode -- */
   body.thumb { background: radial-gradient(115% 85% at 50% 10%, #46506a 0%, #283043 36%, #141821 72%, #0a0c11 100%); }
-  body.thumb #hud, body.thumb #hint, body.thumb #matPanel { display: none !important; }
+  body.thumb #hud, body.thumb #hint, body.thumb #matPanel, body.thumb #stateBar { display: none !important; }
 </style>
 <script src="/libs/three.min.js"></script>
 <script src="/libs/GLTFLoader.js"></script>
@@ -188,8 +242,24 @@
       <button id="mpNone" type="button">全部隐藏</button>
       <span id="mpCount"></span>
     </div>
+    <div class="mp-save-row">
+      <button id="mpSaveState" type="button" title="把当前已勾选的材质保存为一个显示状态">保存当前状态</button>
+    </div>
+    <div id="mpStateForm" class="mp-state-form" hidden>
+      <div class="row">
+        <input id="mpStateName" type="text" maxlength="24" placeholder="状态名称，如：只看头发" autocomplete="off">
+        <button id="mpStateOk" class="pri" type="button">保存</button>
+        <button id="mpStateCancel" type="button">取消</button>
+      </div>
+      <div id="mpStateErr" class="mp-state-err"></div>
+    </div>
   </div>
 </aside>
+
+<div id="stateBar" hidden>
+  <span class="sb-label">材质状态</span>
+  <div id="sbChips"></div>
+</div>
 
 <div id="err"></div>
 <script src="/js/viewer.js"></script>
