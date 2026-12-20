@@ -19,6 +19,7 @@ import re
 import struct
 import time
 import zlib
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import p2c_to_obj as base
 
@@ -50,8 +51,39 @@ def _alpha_palette(a0, a1):
             (2 * a0 + 3 * a1) // 5, (a0 + 4 * a1) // 5, 0, 255)
 
 
+# 2-bit color indices / 3-bit alpha indices for a whole block row (4 pixels).
+# DXT stores 4x4 blocks row-major: four 2-bit color indices fill one byte per
+# row, and four 3-bit alpha indices fill 12 bits per row.
+_ROW_IDX = tuple(tuple((b >> (2 * k)) & 3 for k in range(4)) for b in range(256))
+_AROW_IDX = tuple(tuple((v >> (3 * k)) & 7 for k in range(4)) for v in range(4096))
+_RGB565_LUT = None
+
+
+def _rgb565_luts():
+    global _RGB565_LUT
+    if _RGB565_LUT is None:
+        comp = []
+        rgba = []
+        for c in range(65536):
+            r = ((c >> 11) & 31)
+            g = ((c >> 5) & 63)
+            b = (c & 31)
+            r = (r << 3) | (r >> 2)
+            g = (g << 2) | (g >> 4)
+            b = (b << 3) | (b >> 2)
+            comp.append((r, g, b))
+            rgba.append(bytes((r, g, b, 255)))
+        _RGB565_LUT = (tuple(comp), tuple(rgba))
+    return _RGB565_LUT
+
+
 def decode_dxt(data, w, h, dxt1):
-    """Decode mip 0 of DXT1 / DXT5 into RGBA rows (bottom-up as stored)."""
+    """Decode mip 0 of DXT1 / DXT5 into RGBA rows (bottom-up as stored).
+
+    Row-wise lookup tables instead of per-pixel shifts: each block row (4
+    pixels) is assembled from four palette bytes, which keeps 1024x1024
+    textures well under a second in pure Python.
+    """
     bw = (w + 3) // 4
     bh = (h + 3) // 4
     bs = 8 if dxt1 else 16
@@ -60,54 +92,110 @@ def decode_dxt(data, w, h, dxt1):
         raise ValueError('DXT data too short (%d < %d)' % (len(data), need))
     out = bytearray(w * h * 4)
     stride = w * 4
+    row_idx = _ROW_IDX
+    comp, rgba = _rgb565_luts()
+    mv = memoryview(data)
     p = 0
-    for by in range(bh):
-        y0 = by * 4
-        rows = min(4, h - y0)
-        for bx in range(bw):
-            x0 = bx * 4
-            cols = min(4, w - x0)
-            blk = data[p:p + bs]
-            p += bs
-            if dxt1:
+    if dxt1:
+        for by in range(bh):
+            y0 = by * 4
+            rows = min(4, h - y0)
+            base = y0 * stride
+            full_cols = w == 4 * bw  # w multiple of 4: every block row is full
+            for bx in range(bw):
+                x0 = bx * 4
+                blk = mv[p:p + 8]
+                p += 8
                 c0 = blk[0] | (blk[1] << 8)
                 c1 = blk[2] | (blk[3] << 8)
-                cbits = blk[4] | (blk[5] << 8) | (blk[6] << 16) | (blk[7] << 24)
-                pal = _dxt_palettes(c0, c1, True)
-                combo = []
-                for ci in range(4):
-                    rgb = pal[ci]
-                    if c0 <= c1 and ci == 3:
-                        combo.append(b'\x00\x00\x00\x00')
-                    else:
-                        combo.append(bytes((rgb[0], rgb[1], rgb[2], 255)))
+                idxs = blk[4] | (blk[5] << 8) | (blk[6] << 16) | (blk[7] << 24)
+                a = comp[c0]
+                b = comp[c1]
+                if c0 <= c1:
+                    tab = (rgba[c0], rgba[c1],
+                           bytes(((a[0] + b[0]) >> 1, (a[1] + b[1]) >> 1, (a[2] + b[2]) >> 1, 255)),
+                           b'\x00\x00\x00\x00')
+                else:
+                    tab = (rgba[c0], rgba[c1],
+                           bytes(((2 * a[0] + b[0]) // 3, (2 * a[1] + b[1]) // 3, (2 * a[2] + b[2]) // 3, 255)),
+                           bytes(((a[0] + 2 * b[0]) // 3, (a[1] + 2 * b[1]) // 3, (a[2] + 2 * b[2]) // 3, 255)))
+                o = base + x0 * 4
+                if full_cols and rows == 4:
+                    i = row_idx[idxs & 255]
+                    out[o:o + 16] = tab[i[0]] + tab[i[1]] + tab[i[2]] + tab[i[3]]
+                    o += stride
+                    i = row_idx[(idxs >> 8) & 255]
+                    out[o:o + 16] = tab[i[0]] + tab[i[1]] + tab[i[2]] + tab[i[3]]
+                    o += stride
+                    i = row_idx[(idxs >> 16) & 255]
+                    out[o:o + 16] = tab[i[0]] + tab[i[1]] + tab[i[2]] + tab[i[3]]
+                    o += stride
+                    i = row_idx[(idxs >> 24) & 255]
+                    out[o:o + 16] = tab[i[0]] + tab[i[1]] + tab[i[2]] + tab[i[3]]
+                    continue
+                cols = min(4, w - x0)
+                n = cols * 4
                 for r in range(rows):
-                    row = bytearray(cols * 4)
-                    for c in range(cols):
-                        i = r * 4 + c
-                        row[c * 4:c * 4 + 4] = combo[(cbits >> (2 * i)) & 3]
-                    o = (y0 + r) * stride + x0 * 4
-                    out[o:o + cols * 4] = row
-            else:
+                    i = row_idx[(idxs >> (8 * r)) & 255]
+                    rb = tab[i[0]] + tab[i[1]] + tab[i[2]] + tab[i[3]]
+                    out[o + r * stride:o + r * stride + n] = rb if n == 16 else rb[:n]
+    else:
+        for by in range(bh):
+            y0 = by * 4
+            rows = min(4, h - y0)
+            base = y0 * stride
+            full_cols = w == 4 * bw
+            for bx in range(bw):
+                x0 = bx * 4
+                blk = mv[p:p + 16]
+                p += 16
                 a0 = blk[0]
                 a1 = blk[1]
                 abits = int.from_bytes(blk[2:8], 'little')
                 c0 = blk[8] | (blk[9] << 8)
                 c1 = blk[10] | (blk[11] << 8)
                 cbits = blk[12] | (blk[13] << 8) | (blk[14] << 16) | (blk[15] << 24)
-                pal = _dxt_palettes(c0, c1, False)
+                a = comp[c0]
+                b = comp[c1]
+                p0 = a
+                p1 = b
+                p2 = ((2 * a[0] + b[0]) // 3, (2 * a[1] + b[1]) // 3, (2 * a[2] + b[2]) // 3)
+                p3 = ((a[0] + 2 * b[0]) // 3, (a[1] + 2 * b[1]) // 3, (a[2] + 2 * b[2]) // 3)
                 apal = _alpha_palette(a0, a1)
-                combo = []
-                for ci in range(4):
-                    rgb = pal[ci]
-                    combo.append([bytes((rgb[0], rgb[1], rgb[2], av)) for av in apal])
+                tab = []
+                for (r_, g_, b_) in (p0, p1, p2, p3):
+                    for av in apal:
+                        tab.append(bytes((r_, g_, b_, av)))
+                o = base + x0 * 4
+                if full_cols and rows == 4:
+                    ci = row_idx[cbits & 255]
+                    ai = _AROW_IDX[abits & 4095]
+                    out[o:o + 16] = (tab[ci[0] * 8 + ai[0]] + tab[ci[1] * 8 + ai[1]] +
+                                     tab[ci[2] * 8 + ai[2]] + tab[ci[3] * 8 + ai[3]])
+                    o += stride
+                    ci = row_idx[(cbits >> 8) & 255]
+                    ai = _AROW_IDX[(abits >> 12) & 4095]
+                    out[o:o + 16] = (tab[ci[0] * 8 + ai[0]] + tab[ci[1] * 8 + ai[1]] +
+                                     tab[ci[2] * 8 + ai[2]] + tab[ci[3] * 8 + ai[3]])
+                    o += stride
+                    ci = row_idx[(cbits >> 16) & 255]
+                    ai = _AROW_IDX[(abits >> 24) & 4095]
+                    out[o:o + 16] = (tab[ci[0] * 8 + ai[0]] + tab[ci[1] * 8 + ai[1]] +
+                                     tab[ci[2] * 8 + ai[2]] + tab[ci[3] * 8 + ai[3]])
+                    o += stride
+                    ci = row_idx[(cbits >> 24) & 255]
+                    ai = _AROW_IDX[(abits >> 36) & 4095]
+                    out[o:o + 16] = (tab[ci[0] * 8 + ai[0]] + tab[ci[1] * 8 + ai[1]] +
+                                     tab[ci[2] * 8 + ai[2]] + tab[ci[3] * 8 + ai[3]])
+                    continue
+                cols = min(4, w - x0)
+                n = cols * 4
                 for r in range(rows):
-                    row = bytearray(cols * 4)
-                    for c in range(cols):
-                        i = r * 4 + c
-                        row[c * 4:c * 4 + 4] = combo[(cbits >> (2 * i)) & 3][(abits >> (3 * i)) & 7]
-                    o = (y0 + r) * stride + x0 * 4
-                    out[o:o + cols * 4] = row
+                    ci = row_idx[(cbits >> (8 * r)) & 255]
+                    ai = _AROW_IDX[(abits >> (12 * r)) & 4095]
+                    rb = (tab[ci[0] * 8 + ai[0]] + tab[ci[1] * 8 + ai[1]] +
+                          tab[ci[2] * 8 + ai[2]] + tab[ci[3] * 8 + ai[3]])
+                    out[o + r * stride:o + r * stride + n] = rb if n == 16 else rb[:n]
     return bytes(out)
 
 
@@ -807,10 +895,18 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     the OBJ export convention (mirror X flips x and winding).
     """
     h = snap['hair'][hi]
+    mt = snap['materials'][h['mat']]
+    meshes = snap['meshes']
+    me = meshes[h['mesh']] if 0 <= h['mesh'] < len(meshes) else None
+    return _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror)
+
+
+def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror):
+    """Worker body of build_hair_arrays; takes the hair entry, material and
+    scalp mesh directly so it can run in a separate process."""
     S = h['strands']
     P = h['pointsPerStrand']
     parts = h['particles']
-    mt = snap['materials'][h['mat']]
     spread_raw = float(mt['floats'].get('_MaxSpread', 0.012))
     if not math.isfinite(spread_raw) or spread_raw < 0.0:
         spread_raw = 0.012
@@ -914,7 +1010,6 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     raw_guides = [_raw_guide(s) for s in range(S)]
     bary_guides = []
     tris = []
-    me = snap['meshes'][h['mesh']] if 0 <= h['mesh'] < len(snap['meshes']) else None
     if me and me.get('verts') and me.get('subs') and me['subs']:
         idx_raw = me['subs'][0][1]
         for ti in range(0, len(idx_raw) - 2, 3):
@@ -1343,6 +1438,55 @@ class GlbBuilder:
 
 
 # ---------------------------------------------------------------------------
+# Parallel prefetch workers (texture PNG, material stats, hair expansion)
+# ---------------------------------------------------------------------------
+_WORKER_STORE = None
+
+
+def _pool_init(p2c_dir, flip):
+    global _WORKER_STORE
+    _WORKER_STORE = GlbStore(p2c_dir, flip)
+
+
+def _pool_task(task):
+    """Run one independent export job in a worker process.
+
+    Returns (task, value, notes). Textures and hair systems are independent,
+    so every job can run on any worker; each worker keeps its own texture
+    cache so repeated colour/alpha loads stay shared within that process.
+    """
+    kind = task[0]
+    if kind == 'img':
+        _, color_idx, alpha_idx, alpha_scale = task
+        store = _WORKER_STORE
+        res = store.image_png(color_idx, alpha_idx, alpha_scale)
+        return task, res, list(store.notes)
+    if kind == 'stats':
+        store = _WORKER_STORE
+        return task, store.stats(task[1]), list(store.notes)
+    _, hi, h, mt, me, density, points, width_m, mirror = task
+    res = _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror)
+    return task, res, []
+
+
+def _stats_candidates(mats, used_order):
+    """Texture indices whose block-wise stats plan_material may request."""
+    want = set()
+    for mi in used_order:
+        m = mats[mi]
+        sh = m.get('shader', '')
+        if 'HairOpt' in sh or 'AlphaMask' in sh or 'MainSeparateAlphaLayerScalp' in sh:
+            continue
+        if not ('Transparent' in sh or 'Glass' in sh or 'SeparateAlpha' in sh):
+            continue
+        for prop in ('_MainTex', '_ColorTex', '_DecalTex', '_AlphaTex', '_GlossTex', '_SpecTex'):
+            idx = _tex_idx(m, prop)
+            if idx >= 0:
+                want.add(idx)
+    return sorted(want)
+
+
+# ---------------------------------------------------------------------------
 # Main export
 # ---------------------------------------------------------------------------
 def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
@@ -1390,6 +1534,84 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         # particle colours are bright relative to the shaded surface; scale a bit
         hair_tint = [min(1.0, c * 0.8) for c in mean]
 
+    # ---- worker pool (texture decode/png, stats, hair) ---------------------
+    pool = None
+    pool_broken = False
+    note_seen = set(store.notes)
+
+    def add_notes(notes):
+        for n in notes:
+            if n not in note_seen:
+                note_seen.add(n)
+                store.notes.append(n)
+
+    def worker_count(n):
+        raw = os.environ.get('P2C_JOBS', '').strip()
+        if raw:
+            try:
+                v = int(raw)
+            except ValueError:
+                v = 0
+            return max(1, min(v, n)) if v > 1 else 1
+        if n <= 1:
+            return 1
+        return max(1, min(os.cpu_count() or 1, 16, n))
+
+    def run_prefetch(tasks, apply, sequential):
+        """Run independent tasks in worker processes; fall back to serial."""
+        nonlocal pool, pool_broken
+        if not tasks:
+            return
+        done = set()
+        workers = worker_count(len(tasks))
+        if workers > 1 and not pool_broken:
+            try:
+                if pool is None:
+                    pool = ProcessPoolExecutor(max_workers=workers, initializer=_pool_init,
+                                               initargs=(p2c_dir, tex_flip))
+                futs = {pool.submit(_pool_task, t): i for i, t in enumerate(tasks)}
+                for fut in as_completed(futs):
+                    i = futs[fut]
+                    task, val, notes = fut.result()
+                    done.add(i)
+                    apply(task, val, notes)
+                return
+            except Exception as e:
+                pool_broken = True
+                if pool is not None:
+                    try:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                    except Exception:
+                        pass
+                    pool = None
+                log('并行预取失败，改用单线程：%s' % (e,))
+        for i, t in enumerate(tasks):
+            if i not in done:
+                sequential(t)
+
+    def shutdown_pool():
+        nonlocal pool
+        if pool is not None:
+            try:
+                pool.shutdown(wait=True)
+            except Exception:
+                pass
+            pool = None
+
+    # material planning samples texture averages; decode those blocks in
+    # parallel first so planning does not stall on single-threaded reads
+    stats_tasks = [('stats', idx) for idx in _stats_candidates(mats, used_order)]
+
+    def apply_stats(task, val, notes):
+        store._stats[task[1]] = val
+        add_notes(notes)
+
+    def seq_stats(task):
+        idx = task[1]
+        store._stats[idx] = store.stats(idx)
+
+    run_prefetch(stats_tasks, apply_stats, seq_stats)
+
     plans = {}
     jobs = set()
     for mi in used_order:
@@ -1413,6 +1635,43 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
             progress(unit_state['done'], total_units, label)
 
     emitted_jobs = set()
+
+    # ---- prefetch textures and hair in parallel ----------------------------
+    hair_results = {}
+    hair_tasks = []
+    for hi in range(nhair):
+        h = snap['hair'][hi]
+        if h.get('strands', 0) <= 0 or not h.get('particles'):
+            continue
+        mt = mats[h['mat']]
+        lw = hair_length_weights(mt)
+        if lw is not None and max(lw) < HAIR_MIN_LENGTH_FRACTION:
+            continue
+        mesh_i = h['mesh']
+        me = meshes[mesh_i] if 0 <= mesh_i < len(meshes) else None
+        hair_tasks.append(('hair', hi, h, mt, me, hair_density, hair_points,
+                           hair_width_mm / 1000.0, mirror))
+
+    def apply_prefetch(task, val, notes):
+        add_notes(notes)
+        if task[0] == 'img':
+            store.images[(task[1], task[2], round(task[3], 4))] = val
+            if task not in emitted_jobs:
+                emitted_jobs.add(task)
+                tick('GLB 贴图')
+        else:
+            hair_results[task[1]] = val
+
+    def seq_prefetch(task):
+        if task[0] == 'img':
+            apply_prefetch(task, store.image_png(task[1], task[2], task[3]), [])
+        else:
+            _, hi, h, mt, me, density, points, width_m, m_ = task
+            res = _build_hair_blob(h, hi, mt, me, density, points, width_m, m_)
+            apply_prefetch(task, res, [])
+
+    run_prefetch(sorted(jobs, key=str) + hair_tasks, apply_prefetch, seq_prefetch)
+    shutdown_pool()
 
     def gltf_mat_for(mi):
         if mi in mat_idx_cache:
@@ -1574,8 +1833,10 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
             log('头发 %d: _Length 过小（%s），按不可见跳过' %
                 (hi, '/'.join('%.3g' % x for x in lw)))
             continue
-        ha = build_hair_arrays(snap, hi, hair_density, hair_points,
-                               hair_width_mm / 1000.0, mirror)
+        ha = hair_results.pop(hi, None)
+        if ha is None:
+            ha = build_hair_arrays(snap, hi, hair_density, hair_points,
+                                   hair_width_mm / 1000.0, mirror)
         pos, nor, colb, inds, nstr, ntris, morphs = ha
         if not inds:
             continue
