@@ -674,6 +674,10 @@ HAIR_ROOT_MAX_FRAC = 0.75
 HAIR_ROOT_MAX = 0.011
 HAIR_ROOT_MIN = 0.0015
 HAIR_ROOT_NORMAL = 0.35
+# VaM's HairOpt shader uses small _MaxSpread values (normally <= 0.025 m);
+# some exports leave it near 0.5, which would scatter sub-strands half a metre
+# away from their guide. Cap it to the normal working range.
+HAIR_SPREAD_MAX = 0.03
 
 
 def _guide_root_radii(roots, spread):
@@ -734,7 +738,10 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     P = h['pointsPerStrand']
     parts = h['particles']
     mt = snap['materials'][h['mat']]
-    spread = float(mt['floats'].get('_MaxSpread', 0.012))
+    spread_raw = float(mt['floats'].get('_MaxSpread', 0.012))
+    if not math.isfinite(spread_raw) or spread_raw < 0.0:
+        spread_raw = 0.012
+    spread = min(spread_raw, HAIR_SPREAD_MAX)
     light = h['lightCenter']
     sx = -1.0 if mirror else 1.0
     rng = random.Random(7919 + hi * 131)
