@@ -110,6 +110,68 @@ def decode_dxt(data, w, h, dxt1):
     return bytes(out)
 
 
+def _dxt_mean(data, w, h, dxt1):
+    """Mean RGBA (0..1) of a DXT1/DXT5 mip 0, sampling at most ~16x16 blocks."""
+    bw = (w + 3) // 4
+    bh = (h + 3) // 4
+    step = 1
+    while (bw // step) * (bh // step) > 1024:
+        step += 1
+    bs = 8 if dxt1 else 16
+    need = bw * bh * bs
+    if len(data) < need:
+        raise ValueError('DXT data too short (%d < %d)' % (len(data), need))
+    sr = sg = sb = sa = 0.0
+    cnt = 0
+    for by in range(0, bh, step):
+        y0 = by * 4
+        rows = min(4, h - y0)
+        for bx in range(0, bw, step):
+            x0 = bx * 4
+            cols = min(4, w - x0)
+            p = (by * bw + bx) * bs
+            blk = data[p:p + bs]
+            if dxt1:
+                c0 = blk[0] | (blk[1] << 8)
+                c1 = blk[2] | (blk[3] << 8)
+                cbits = blk[4] | (blk[5] << 8) | (blk[6] << 16) | (blk[7] << 24)
+                pal = _dxt_palettes(c0, c1, True)
+                for r in range(rows):
+                    for c in range(cols):
+                        i = r * 4 + c
+                        ci = (cbits >> (2 * i)) & 3
+                        if c0 <= c1 and ci == 3:
+                            continue
+                        rgb = pal[ci]
+                        sr += rgb[0]
+                        sg += rgb[1]
+                        sb += rgb[2]
+                        sa += 255
+                        cnt += 1
+            else:
+                a0 = blk[0]
+                a1 = blk[1]
+                abits = int.from_bytes(blk[2:8], 'little')
+                c0 = blk[8] | (blk[9] << 8)
+                c1 = blk[10] | (blk[11] << 8)
+                cbits = blk[12] | (blk[13] << 8) | (blk[14] << 16) | (blk[15] << 24)
+                pal = _dxt_palettes(c0, c1, False)
+                apal = _alpha_palette(a0, a1)
+                for r in range(rows):
+                    for c in range(cols):
+                        i = r * 4 + c
+                        rgb = pal[(cbits >> (2 * i)) & 3]
+                        sr += rgb[0]
+                        sg += rgb[1]
+                        sb += rgb[2]
+                        sa += apal[(abits >> (3 * i)) & 7]
+                        cnt += 1
+    if cnt == 0:
+        return (0.0, 0.0, 0.0, 0.0)
+    d = cnt * 255.0
+    return (sr / d, sg / d, sb / d, sa / d)
+
+
 # ---------------------------------------------------------------------------
 # PNG encoding
 # ---------------------------------------------------------------------------
@@ -146,6 +208,7 @@ class GlbStore:
         self.flip = flip
         self.raw = {}
         self.images = {}     # cache key -> png bytes (or None)
+        self._stats = {}
         self.notes = []
 
     def _load(self, idx):
@@ -208,6 +271,65 @@ class GlbStore:
         self.raw[idx] = t
         return t
 
+    def stats(self, idx):
+        """Mean (r, g, b, a) of a texture in 0..1, cached; None if unavailable.
+
+        DXT textures are sampled block-wise instead of fully decoded: planning
+        only needs averages (gloss/specular/alpha strength), so this avoids
+        spending a full decode on textures that are not embedded in the GLB.
+        """
+        if idx is None or idx < 0:
+            return None
+        if idx in self._stats:
+            return self._stats[idx]
+        res = None
+        try:
+            src_path = os.path.join(self.p2c_dir, 't%04d.p2ct' % idx)
+            if not os.path.isfile(src_path):
+                raise IOError('file missing')
+            t0 = base.read_texture(src_path)
+            if t0.get('cube'):
+                raise ValueError('cubemap')
+            w, h, fmt, data = t0['w'], t0['h'], t0['format'], t0['data']
+            n = w * h
+            if fmt in (10, 12):
+                res = _dxt_mean(data, w, h, fmt == 10)
+            elif fmt == 4:  # RGBA32
+                if len(data) < n * 4:
+                    raise ValueError('RGBA32 data short')
+                s = [sum(data[i:n * 4:4]) / (n * 255.0) for i in range(4)]
+                res = (s[0], s[1], s[2], s[3])
+            elif fmt == 3:  # RGB24
+                if len(data) < n * 3:
+                    raise ValueError('RGB24 data short')
+                res = (sum(data[0:n * 3:3]) / (n * 255.0),
+                       sum(data[1:n * 3:3]) / (n * 255.0),
+                       sum(data[2:n * 3:3]) / (n * 255.0), 1.0)
+            elif fmt == 14:  # BGRA32
+                if len(data) < n * 4:
+                    raise ValueError('BGRA32 data short')
+                res = (sum(data[2:n * 4:4]) / (n * 255.0),
+                       sum(data[1:n * 4:4]) / (n * 255.0),
+                       sum(data[0:n * 4:4]) / (n * 255.0),
+                       sum(data[3:n * 4:4]) / (n * 255.0))
+            elif fmt == 5:  # ARGB32
+                if len(data) < n * 4:
+                    raise ValueError('ARGB32 data short')
+                res = (sum(data[1:n * 4:4]) / (n * 255.0),
+                       sum(data[2:n * 4:4]) / (n * 255.0),
+                       sum(data[3:n * 4:4]) / (n * 255.0),
+                       sum(data[0:n * 4:4]) / (n * 255.0))
+            elif fmt == 1:  # Alpha8
+                if len(data) < n:
+                    raise ValueError('Alpha8 data short')
+                res = (1.0, 1.0, 1.0, sum(data[:n]) / (n * 255.0))
+            else:
+                raise ValueError('unsupported texture format %s' % base.TF.get(fmt, fmt))
+        except Exception:
+            res = None
+        self._stats[idx] = res
+        return res
+
     def image_png(self, color_idx, alpha_idx=None, alpha_scale=1.0):
         """PNG bytes for colour texture with optional separate alpha source.
 
@@ -233,7 +355,10 @@ class GlbStore:
                     w, h = color['w'], color['h']
                     buf = bytearray(color['rgba'])
                 else:
-                    buf = bytearray(b'\xff' * (w * h * 4))
+                    # No _MainTex: SeparateAlpha textures (tattoos, lashes,
+                    # masks) carry grey/white ink detail in RGB; keep it.
+                    w, h = alpha['w'], alpha['h']
+                    buf = bytearray(alpha['rgba'])
                 src_a = alpha['rgba'][3::4]
                 if alpha_scale <= 0.0:
                     self.images[key] = res
@@ -276,26 +401,44 @@ def _roughness(m):
     return max(0.26, min(0.86, 0.86 - 0.06 * sh))
 
 
-def plan_material(m):
+def _srgb_to_linear(c):
+    c = max(0.0, min(1.0, float(c)))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _luminance(rgb):
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+
+
+def _vec4(vec, key, default):
+    v = list(vec.get(key, default))
+    while len(v) < 4:
+        v.append(1.0)
+    return [max(0.0, min(1.0, float(c))) for c in v[:4]]
+
+
+def plan_material(m, store=None, hair_tint=None):
     """Decide glTF appearance for a snapshot material.
 
     Returns dict: skip(reason) | alpha_mode, cutoff, color [r,g,b,a],
     double_sided, roughness, color_tex (tuple args for store.image_png) or None,
-    normal_tex (idx) or None, hair(bool).
+    normal_tex (idx) or None, hair(bool), metallic, specular (KHR specular
+    params or None), normal_scale.
     """
     shader = m['shader']
     fl = m['floats']
     vec = m['vectors']
-    col = list(vec.get('_Color', (1.0, 1.0, 1.0, 1.0)))
-    while len(col) < 4:
-        col.append(1.0)
-    col = [max(0.0, min(1.0, float(c))) for c in col[:4]]
+    raw = _vec4(vec, '_Color', (1.0, 1.0, 1.0, 1.0))
+    # Unity material colours are sRGB; glTF factors are linear.
+    col = [_srgb_to_linear(raw[0]), _srgb_to_linear(raw[1]), _srgb_to_linear(raw[2]), raw[3]]
+    spec_col = [_srgb_to_linear(c) for c in _vec4(vec, '_SpecColor', (1.0, 1.0, 1.0, 1.0))[:3]]
 
     no_cull = 'NoCull' in shader
     double_sided = no_cull or ('Cull' not in shader)
     if 'HairOpt' in shader:
         return dict(alpha_mode='OPAQUE', color=[1.0, 1.0, 1.0, 1.0], double_sided=True,
-                    roughness=0.52, color_tex=None, normal_tex=None, hair=True)
+                    roughness=0.52, color_tex=None, normal_tex=None, hair=True,
+                    metallic=0.0, specular=None, normal_scale=1.0)
     is_transparent = ('Transparent' in shader) or ('Glass' in shader)
     is_mask = 'AlphaMask' in shader
     sep_alpha = ('SeparateAlpha' in shader)
@@ -306,7 +449,8 @@ def plan_material(m):
             break
     main_idx = _tex_idx(m, main_prop) if main_prop else -1
     bump_idx = _tex_idx(m, '_BumpMap')
-    rough = _roughness(m)
+    glass_shader = ('Glass' in shader)
+    rough = 0.06 if glass_shader else _roughness(m)
 
     if is_mask:
         # Alpha cutout (cornea). Alpha comes from the main texture.
@@ -316,21 +460,110 @@ def plan_material(m):
         return dict(alpha_mode='MASK', cutoff=max(0.01, min(0.99, cutoff)), color=col,
                     double_sided=True, roughness=rough,
                     color_tex=dict(color_idx=main_idx, alpha_idx=main_idx, alpha_scale=1.0),
-                    normal_tex=None)
+                    normal_tex=None, metallic=0.0, specular=None, normal_scale=1.0)
+
+    # Hair scalp cap: painted hair in _MainTex, coverage in separate _AlphaTex.
+    # The shader tints the white strand texture with the hair colour; _Color is
+    # black/transparent here, so use the actual hair particle colour instead.
+    if 'MainSeparateAlphaLayerScalp' in shader:
+        if main_idx < 0:
+            return dict(skip='scalp material without main texture')
+        adj = float(fl.get('_AlphaAdjust', 0.0))
+        scale = max(0.0, 1.0 + adj)
+        alpha_idx = _tex_idx(m, '_AlphaTex')
+        if alpha_idx >= 0 and scale <= 0.0:
+            return dict(skip='fully transparent (alpha adjust -1)')
+        tint = list(hair_tint) if hair_tint else [0.05, 0.04, 0.035]
+        # The two-pass scalp shader accumulates coverage; boosting alpha keeps
+        # the painted hair dense instead of a grey veil over the skin.
+        color_tex = dict(color_idx=main_idx,
+                         alpha_idx=alpha_idx if alpha_idx >= 0 else None,
+                         alpha_scale=min(2.5, scale * 2.0))
+        return dict(alpha_mode='BLEND' if alpha_idx >= 0 else 'OPAQUE', cutoff=0.0,
+                    color=[tint[0], tint[1], tint[2], 1.0], double_sided=True,
+                    roughness=0.55, color_tex=color_tex, normal_tex=None,
+                    metallic=0.0, specular=None, normal_scale=1.0)
 
     if sep_alpha or is_transparent:
-        # SeparateAlpha: base colour (main tex or _Color) + alpha from _AlphaTex
+        # VaM transparent / separate-alpha family: diffuse = _Color * _MainTex,
+        # alpha = _AlphaTex.a * (1 + _AlphaAdjust), gloss/specular from the
+        # Gloss/Shininess/Specular parameters. Map them onto glTF PBR.
         alpha_idx = _tex_idx(m, '_AlphaTex')
+        gloss_idx = _tex_idx(m, '_GlossTex')
+        spec_idx = _tex_idx(m, '_SpecTex')
         adj = float(fl.get('_AlphaAdjust', 0.0))
-        scale = 1.0 + adj
+        scale = max(0.0, 1.0 + adj)
+        diff_off = float(fl.get('_DiffOffset', 0.0))
+        diff_scale = max(0.0, 1.0 + diff_off)
+        gloss_stats = store.stats(gloss_idx) if (store is not None and gloss_idx >= 0) else None
+        spec_stats = store.stats(spec_idx) if (store is not None and spec_idx >= 0) else None
+        alpha_stats = store.stats(alpha_idx) if (store is not None and alpha_idx >= 0) else None
+        alpha_mean = alpha_stats[3] if alpha_stats is not None else None
+
+        if gloss_stats is not None:
+            gloss = max(0.0, min(1.0, _luminance(gloss_stats[:3]) + float(fl.get('_GlossOffset', 0.0))))
+        else:
+            gloss = max(0.0, min(1.0, 0.5 + float(fl.get('_GlossOffset', 0.0))))
+        shin = max(0.0, min(1.0, (float(fl.get('_Shininess', 3.0)) - 2.0) / 6.0))
+        glossy = max(0.0, min(1.0, 0.7 * gloss + 0.3 * shin))
+        rough = max(0.12, min(0.95, 1.0 - 0.85 * glossy))
+
+        spec_eff = max(0.0, float(fl.get('_SpecInt', 1.0)) * (1.0 + float(fl.get('_SpecOffset', 0.0))))
+        # Only a fully killed diffuse (Diffuse Offset -1) is treated as metal;
+        # black glossy materials with strong tinted specular (earrings) keep a
+        # black base and get their gold glints from KHR_materials_specular.
+        metal = diff_off <= -0.9
+        if metal:
+            # Diffuse Offset -1 removes the albedo and leaves tinted specular
+            # (metal buckles): glTF metallic workflow reproduces that look.
+            if spec_stats is not None:
+                base_rgb = [min(1.0, spec_col[i] * spec_stats[i]) for i in range(3)]
+            else:
+                base_rgb = [min(1.0, c) for c in spec_col]
+            if max(base_rgb) < 0.02:
+                base_rgb = [1.0, 1.0, 1.0]
+            return dict(alpha_mode='OPAQUE', cutoff=0.0,
+                        color=[base_rgb[0], base_rgb[1], base_rgb[2], 1.0],
+                        double_sided=double_sided, roughness=rough,
+                        color_tex=None, normal_tex=bump_idx if bump_idx >= 0 else None,
+                        metallic=1.0, specular=None, normal_scale=1.0)
+
+        tint_mul = [min(1.0, col[i] * diff_scale) for i in range(3)]
+        spec_tint = list(spec_col)
+        if spec_stats is not None:
+            smax = max(spec_stats[0], spec_stats[1], spec_stats[2], 1e-6)
+            spec_tint = [spec_tint[i] * min(1.0, spec_stats[i] / smax) for i in range(3)]
+            spec_eff *= max(0.0, min(1.0, 0.35 + 1.6 * _luminance(spec_stats[:3])))
+        spec_factor = max(0.0, min(1.0, spec_eff * 0.5))
+        specular = None
+        if spec_factor > 0.02 and max(spec_tint) > 0.02:
+            boost = max(1.0, min(3.0, spec_eff * 0.35))
+            spec_color = [min(3.0, max(0.0, c * boost)) for c in spec_tint]
+            specular = dict(factor=round(spec_factor, 4),
+                            color=[round(c, 4) for c in spec_color])
+        normal_tex = bump_idx if bump_idx >= 0 else None
+
         if alpha_idx >= 0:
-            color_tex = dict(color_idx=main_idx if main_idx >= 0 else None,
-                             alpha_idx=alpha_idx, alpha_scale=max(0.0, scale))
-            eff_a = col[3]
             if scale <= 0.0:
                 return dict(skip='fully transparent (alpha adjust -1)')
-            return dict(alpha_mode='BLEND', cutoff=0.0, color=[col[0], col[1], col[2], eff_a],
-                        double_sided=True, roughness=rough, color_tex=color_tex, normal_tex=None)
+            eff_a = col[3]
+            if eff_a <= 0.004:
+                return dict(skip='fully transparent (alpha %.3f)' % eff_a)
+            if main_idx >= 0 and alpha_mean is not None and alpha_mean * scale >= 0.99 and eff_a >= 0.999:
+                # Alpha layer is opaque apart from UV edge padding (e.g. the
+                # white collar); rendering it as opaque avoids blend sorting
+                # dots along the seams.
+                return dict(alpha_mode='OPAQUE', cutoff=0.0,
+                            color=[tint_mul[0], tint_mul[1], tint_mul[2], 1.0],
+                            double_sided=True, roughness=rough,
+                            color_tex=dict(color_idx=main_idx, alpha_idx=None, alpha_scale=1.0),
+                            normal_tex=normal_tex, metallic=0.0, specular=specular, normal_scale=1.0)
+            color_tex = dict(color_idx=main_idx if main_idx >= 0 else None,
+                             alpha_idx=alpha_idx, alpha_scale=scale)
+            return dict(alpha_mode='BLEND', cutoff=0.0,
+                        color=[tint_mul[0], tint_mul[1], tint_mul[2], eff_a],
+                        double_sided=True, roughness=rough, color_tex=color_tex,
+                        normal_tex=normal_tex, metallic=0.0, specular=specular, normal_scale=1.0)
         # no alpha texture: opacity comes from _Color.a adjusted
         eff_a = max(0.0, min(1.0, col[3] * scale))
         if eff_a <= 0.004:
@@ -338,18 +571,20 @@ def plan_material(m):
         color_tex = None
         if main_idx >= 0:
             color_tex = dict(color_idx=main_idx, alpha_idx=None, alpha_scale=1.0)
-        return dict(alpha_mode='BLEND' if (is_transparent or sep_alpha) and eff_a < 0.999 else 'OPAQUE',
-                    cutoff=0.0, color=[col[0], col[1], col[2], eff_a],
-                    double_sided=True, roughness=rough, color_tex=color_tex, normal_tex=None)
+        return dict(alpha_mode='BLEND' if eff_a < 0.999 else 'OPAQUE', cutoff=0.0,
+                    color=[tint_mul[0], tint_mul[1], tint_mul[2], eff_a],
+                    double_sided=True, roughness=rough, color_tex=color_tex,
+                    normal_tex=normal_tex, metallic=0.0, specular=specular, normal_scale=1.0)
 
     # Opaque shaded materials (GlossNMTessMapped..., GlossNMCull, Cull, glass-like)
-    if 'Glass' in shader:
-        rough = 0.06
+    diff_scale = max(0.0, 1.0 + float(fl.get('_DiffOffset', 0.0)))
+    col = [min(1.0, col[0] * diff_scale), min(1.0, col[1] * diff_scale), min(1.0, col[2] * diff_scale), col[3]]
     color_tex = None
     if main_idx >= 0:
         color_tex = dict(color_idx=main_idx, alpha_idx=None, alpha_scale=1.0)
     return dict(alpha_mode='OPAQUE', cutoff=0.0, color=col, double_sided=double_sided,
-                roughness=rough, color_tex=color_tex, normal_tex=bump_idx if bump_idx >= 0 else None)
+                roughness=rough, color_tex=color_tex, normal_tex=bump_idx if bump_idx >= 0 else None,
+                metallic=0.0, specular=None, normal_scale=1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -743,12 +978,18 @@ class GlbBuilder:
         return ti
 
     def material(self, name, plan, color_tex_idx, normal_tex_idx):
+        metallic = float(plan.get('metallic', 0.0))
+        spec = plan.get('specular')
+        spec_key = None
+        if spec:
+            spec_key = (round(spec['factor'], 4), tuple(round(c, 4) for c in spec['color']))
         key = (name, plan['alpha_mode'], round(plan['cutoff'], 3), tuple(round(c, 4) for c in plan['color']),
-               round(plan['roughness'], 3), plan['double_sided'], color_tex_idx, normal_tex_idx)
+               round(plan['roughness'], 3), round(metallic, 3), spec_key, plan['double_sided'],
+               color_tex_idx, normal_tex_idx)
         if key in self._mat_keys:
             return self._mat_keys[key]
         pbr = dict(baseColorFactor=[round(c, 5) for c in plan['color']],
-                   metallicFactor=0.0, roughnessFactor=round(plan['roughness'], 4))
+                   metallicFactor=round(metallic, 4), roughnessFactor=round(plan['roughness'], 4))
         if color_tex_idx is not None:
             pbr['baseColorTexture'] = dict(index=color_tex_idx)
         mat = dict(name=name[:64], pbrMetallicRoughness=pbr, doubleSided=bool(plan['double_sided']))
@@ -758,6 +999,13 @@ class GlbBuilder:
                 mat['alphaCutoff'] = round(plan['cutoff'], 4)
         if normal_tex_idx is not None:
             mat['normalTexture'] = dict(index=normal_tex_idx)
+            ns = float(plan.get('normal_scale', 1.0))
+            if abs(ns - 1.0) > 1e-3:
+                mat['normalTexture']['scale'] = round(ns, 3)
+        if spec:
+            mat['extensions'] = {'KHR_materials_specular': dict(
+                specularFactor=round(spec['factor'], 4),
+                specularColorFactor=[round(c, 4) for c in spec['color']])}
         self.materials.append(mat)
         mi = len(self.materials) - 1
         self._mat_keys[key] = mi
@@ -794,10 +1042,28 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         if 0 <= mi < len(mats) and mi not in seen_mi:
             seen_mi.add(mi)
             used_order.append(mi)
+    # Scalar hair colour (linear) used to tint painted scalp caps, whose
+    # snapshot _Color is black/transparent because VaM supplies the colour
+    # from the hair particles.
+    hair_tint = None
+    ht = [0.0, 0.0, 0.0]
+    hn = 0
+    for h in snap.get('hair') or []:
+        for p in h.get('particles') or []:
+            if len(p) >= 6 and math.isfinite(p[3]) and math.isfinite(p[4]) and math.isfinite(p[5]):
+                ht[0] += p[3]
+                ht[1] += p[4]
+                ht[2] += p[5]
+                hn += 1
+    if hn > 0:
+        mean = [c / hn for c in ht]
+        # particle colours are bright relative to the shaded surface; scale a bit
+        hair_tint = [min(1.0, c * 0.8) for c in mean]
+
     plans = {}
     jobs = set()
     for mi in used_order:
-        pl = plan_material(mats[mi])
+        pl = plan_material(mats[mi], store, hair_tint)
         plans[mi] = pl
         if pl.get('skip'):
             continue
@@ -1020,6 +1286,8 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
     if not gb.textures:
         for k in ('textures', 'images', 'samplers'):
             gltf.pop(k)
+    if any('extensions' in m for m in gb.materials):
+        gltf['extensionsUsed'] = ['KHR_materials_specular']
     # JSON chunk (4-byte aligned with spaces)
     js = json.dumps(gltf, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     js += b' ' * ((-len(js)) & 3)
