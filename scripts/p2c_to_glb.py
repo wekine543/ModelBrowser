@@ -394,13 +394,70 @@ def _resample_cols(cols, n):
     return out
 
 
+# Sub-strands start spread over a small patch around the guide root instead of
+# all converging on the exact guide point (which reads as one clumped hook at
+# the scalp). The root radius follows the local guide spacing; going past half
+# the nearest-neighbour distance makes neighbouring tufts overlap so the part
+# line is covered by strands rather than showing bare scalp.
+HAIR_ROOT_SPACING_FRAC = 1.15
+HAIR_ROOT_MAX_FRAC = 0.75
+HAIR_ROOT_MAX = 0.011
+HAIR_ROOT_MIN = 0.0015
+HAIR_ROOT_NORMAL = 0.35
+
+
+def _guide_root_radii(roots, spread):
+    """Per-guide root spread radius from the nearest guide root distance."""
+    n = len(roots)
+    radii = [HAIR_ROOT_MIN] * n
+    valid = [i for i, p in enumerate(roots) if p is not None]
+    if not valid:
+        return radii
+    cap = min(spread * HAIR_ROOT_MAX_FRAC, HAIR_ROOT_MAX)
+    cell = 0.01
+    grid = {}
+    for i in valid:
+        p = roots[i]
+        key = (int(math.floor(p[0] / cell)), int(math.floor(p[1] / cell)), int(math.floor(p[2] / cell)))
+        grid.setdefault(key, []).append(i)
+    for i in valid:
+        p = roots[i]
+        cx = int(math.floor(p[0] / cell))
+        cy = int(math.floor(p[1] / cell))
+        cz = int(math.floor(p[2] / cell))
+        best = None
+        ring = 1
+        while True:
+            for gx in range(cx - ring, cx + ring + 1):
+                for gy in range(cy - ring, cy + ring + 1):
+                    for gz in range(cz - ring, cz + ring + 1):
+                        if max(abs(gx - cx), abs(gy - cy), abs(gz - cz)) != ring:
+                            continue
+                        for j in grid.get((gx, gy, gz), ()):
+                            if j == i:
+                                continue
+                            q = roots[j]
+                            d = (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2
+                            if best is None or d < best:
+                                best = d
+            if best is not None and (ring * cell) ** 2 >= best:
+                break
+            if ring * cell > 0.2:
+                break
+            ring += 1
+        d = math.sqrt(best) if best is not None else 0.0
+        radii[i] = max(HAIR_ROOT_MIN, min(HAIR_ROOT_SPACING_FRAC * d, cap))
+    return radii
+
+
 def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     """Expand one hair system into (pos, nor, col, idx) arrays.
 
     Every guide strand becomes `density` thin ribbons whose offset from the
     guide grows toward the tip (max _MaxSpread), with a per-strand colour
-    variation. Coordinates follow the OBJ export convention (mirror X flips
-    x and winding).
+    variation. Roots spread across a small scalp patch around the guide root
+    so a guide does not collapse into a single dark knot. Coordinates follow
+    the OBJ export convention (mirror X flips x and winding).
     """
     h = snap['hair'][hi]
     S = h['strands']
@@ -411,6 +468,13 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     light = h['lightCenter']
     sx = -1.0 if mirror else 1.0
     rng = random.Random(7919 + hi * 131)
+    root_rng = random.Random(104729 + hi * 977)
+    roots = []
+    for s in range(S):
+        p = parts[s * P]
+        ok = math.isfinite(p[0]) and math.isfinite(p[1]) and math.isfinite(p[2])
+        roots.append((p[0], p[1], p[2]) if ok else None)
+    root_radii = _guide_root_radii(roots, spread)
     # Smooth curve: oversample the guide polyline with Catmull-Rom; never
     # clamp to the guide point count (that only produced the raw polyline).
     N = max(4, points)
@@ -425,6 +489,7 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     ntris = 0
     tau = 2.0 * math.pi
     for s in range(S):
+        root_rad = root_radii[s]
         bi = s * P
         pts = []
         cols = []
@@ -476,12 +541,16 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
             wob_f = rng.uniform(1.0, 2.3)
             wob_p = rng.random() * tau
             bright = 0.60 + 0.30 * rng.random()
+            # Uniform disc around the guide root; separate RNG keeps the tip
+            # shape identical to the un-spread conversion.
+            root_r = root_rad * math.sqrt(root_rng.random())
             # twisted cross-section offset (per sub-strand constant direction)
             ring = []
             for k in range(N):
                 lam = k / (N - 1)
                 tx, ty, tz, s1x, s1y, s1z, s2x, s2y, s2z = frames[k]
                 grow = lam ** 0.9
+                fade = 1.0 - grow
                 rad = rho * grow
                 wob = wob_a * math.sin(wob_f * math.pi * lam * 2.0 + wob_p) * lam
                 # off-guide direction u = ca*s1 + sa*s2, lateral v = -sa*s1 + ca*s2
@@ -491,9 +560,14 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
                 vx = -sa * s1x + ca * s2x
                 vy = -sa * s1y + ca * s2y
                 vz = -sa * s1z + ca * s2z
-                px = rp[k][0] + rad * ux + wob * vx
-                py = rp[k][1] + rad * uy + wob * vy
-                pz = rp[k][2] + rad * uz + wob * vz
+                # root offset: mostly along the scalp tangent (s1), only a
+                # little along the scalp normal (s2), fading out toward the tip
+                rx = ca * s1x + sa * HAIR_ROOT_NORMAL * s2x
+                ry = ca * s1y + sa * HAIR_ROOT_NORMAL * s2y
+                rz = ca * s1z + sa * HAIR_ROOT_NORMAL * s2z
+                px = rp[k][0] + rad * ux + wob * vx + root_r * fade * rx
+                py = rp[k][1] + rad * uy + wob * vy + root_r * fade * ry
+                pz = rp[k][2] + rad * uz + wob * vz + root_r * fade * rz
                 # ribbon width direction: cross(tangent, radial dir)
                 wx = ty * uz - tz * uy
                 wy = tz * ux - tx * uz
