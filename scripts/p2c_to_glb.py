@@ -702,11 +702,6 @@ HAIR_ROOT_NORMAL = 0.35
 # some exports leave it near 0.5, which would scatter sub-strands half a metre
 # away from their guide. Cap it to the normal working range.
 HAIR_SPREAD_MAX = 0.03
-# Barycentric hair: fraction of the neighbour-guide spread removed at the tip.
-HAIR_TIP_SHRINK = 0.55
-# Legacy ribbon hair: tip offset is scaled down to this fraction of the
-# radial spread, with a steeper growth curve so the root stays full.
-HAIR_LEGACY_TIP_FRAC = 0.35
 
 
 def _guide_root_radii(roots, spread):
@@ -793,11 +788,7 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     # both halves share paired roots, rebuild the straight side from the
     # mirrored curled guides so the hairstyle stays symmetric.
     def _repair_uncurled_guides(parts, S, P):
-        # Only sparse stylised systems (buns/bangs, a handful of guides) have
-        # unambiguous left/right root pairs. On dense long hair the 3 cm
-        # mirror tolerance matches the wrong neighbour and drags strands
-        # across the face/neck, so leave those systems untouched.
-        if S < 4 or S > 64:
+        if S < 4:
             return
         plist = []
         clist = []
@@ -886,11 +877,7 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
             if a < len(raw_guides) and b < len(raw_guides) and c < len(raw_guides):
                 if len(raw_guides[a]) >= 2 and len(raw_guides[b]) >= 2 and len(raw_guides[c]) >= 2:
                     tris.append((a, b, c))
-    # Barycentric blending is only used when VaM's Length sliders actually
-    # shorten the strands (short/curly styles). Long hair with _Length = 1
-    # keeps the per-guide ribbons: blending neighboring long guides across a
-    # scalp triangle drags sparse strands over the neck and face.
-    use_bary = bool(tris) and max(length_choices or [1.0]) < 0.95
+    use_bary = bool(tris)
     if use_bary:
         def _sample_idx(raw, t):
             m = len(raw)
@@ -928,41 +915,27 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
                     factor = max(0.02, min(1.0, factor))
                 pts_g = []
                 cols_g = []
-                # Pull blended strands toward their dominant guide toward the
-                # tip so tips stay tight instead of fanning out across the
-                # whole scalp triangle.
+                dom_g = []
                 if r1 >= r2 and r1 >= r3:
-                    wd, wd_pt = r1, ra
+                    wd_pt = ra
                 elif r2 >= r3:
-                    wd, wd_pt = r2, rb
+                    wd_pt = rb
                 else:
-                    wd, wd_pt = r3, rc
-                tuck_g = []
+                    wd_pt = rc
                 for k in range(N):
-                    lam = k / (N - 1)
-                    t = lam * factor
+                    t = (k / (N - 1)) * factor
                     qa = _sample_idx(ra, t)
                     qb = _sample_idx(rb, t)
                     qc = _sample_idx(rc, t)
                     qd = _sample_idx(wd_pt, t)
-                    shrink = 1.0 - HAIR_TIP_SHRINK * (lam ** 2.0)
-                    px = r1 * qa[0] + r2 * qb[0] + r3 * qc[0]
-                    py = r1 * qa[1] + r2 * qb[1] + r3 * qc[1]
-                    pz = r1 * qa[2] + r2 * qb[2] + r3 * qc[2]
-                    pts_g.append((qd[0] + (px - qd[0]) * shrink,
-                                  qd[1] + (py - qd[1]) * shrink,
-                                  qd[2] + (pz - qd[2]) * shrink))
+                    pts_g.append((r1 * qa[0] + r2 * qb[0] + r3 * qc[0],
+                                  r1 * qa[1] + r2 * qb[1] + r3 * qc[1],
+                                  r1 * qa[2] + r2 * qb[2] + r3 * qc[2]))
                     cols_g.append((r1 * qa[3] + r2 * qb[3] + r3 * qc[3],
                                    r1 * qa[4] + r2 * qb[4] + r3 * qc[4],
                                    r1 * qa[5] + r2 * qb[5] + r3 * qc[5]))
-                    # Extra tip tuck available through a morph target / viewer
-                    # slider: default blend 0.55 -> 1.0 converges to the
-                    # dominant guide at the tip.
-                    rem = (1.0 - HAIR_TIP_SHRINK) * (lam ** 2.0)
-                    tuck_g.append(((qd[0] - px) * rem,
-                                   (qd[1] - py) * rem,
-                                   (qd[2] - pz) * rem))
-                bary_guides.append((pts_g, cols_g, tuck_g))
+                    dom_g.append((qd[0], qd[1], qd[2]))
+                bary_guides.append((pts_g, cols_g, dom_g))
         roots = [g[0][0] for g in bary_guides]
         root_radii = [0.0] * len(bary_guides)
     halfw0 = max(0.00005, width_m * 0.5)
@@ -970,7 +943,7 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     nor = array.array('f')
     col = bytearray()
     idx = array.array('I')
-    morph = array.array('f')
+    morphs = [array.array('f'), array.array('f'), array.array('f')]
     vbase = 0
     nstr = 0
     ntris = 0
@@ -1007,7 +980,7 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
                 strand_spread = min(spread, max(0.0015, trimmed_len * 0.12))
             work.append((False, pts, cols, strand_spread, root_rad, None))
     for s in range(len(work)):
-        presampled, pts, cols, strand_spread, root_rad, tucks = work[s]
+        presampled, pts, cols, strand_spread, root_rad, dom_pts = work[s]
         if presampled:
             rp = pts
             rc = cols
@@ -1067,15 +1040,10 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
             for k in range(N):
                 lam = k / (N - 1)
                 tx, ty, tz, s1x, s1y, s1z, s2x, s2y, s2z = frames[k]
-                if presampled:
-                    grow = lam ** 2.0
-                else:
-                    grow = lam ** 1.8
+                grow = lam ** 0.9
                 fade = 1.0 - grow
-                rad = rho * grow * (1.0 if presampled else HAIR_LEGACY_TIP_FRAC)
+                rad = rho * grow
                 wob = wob_a * math.sin(wob_f * math.pi * lam * 2.0 + wob_p) * lam
-                if not presampled:
-                    wob *= HAIR_LEGACY_TIP_FRAC
                 # off-guide direction u = ca*s1 + sa*s2, lateral v = -sa*s1 + ca*s2
                 ux = ca * s1x + sa * s2x
                 uy = ca * s1y + sa * s2y
@@ -1094,15 +1062,25 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
                 px = rp[k][0] + ox + root_r * fade * rx
                 py = rp[k][1] + oy + root_r * fade * ry
                 pz = rp[k][2] + oz + root_r * fade * rz
-                # morph target delta: further tuck the tip toward the guide
-                # (removes the remaining radial offset), plus barycentric tuck
-                if presampled and tucks is not None:
-                    gx, gy, gz = tucks[k]
+                # Three morph targets (root / mid / tip tuck): move the
+                # strand center toward its dominant guide (barycentric) or
+                # the un-jittered guide center (ribbon fallback). Bernstein
+                # weights partition unity, so all three at 100% fully tuck.
+                if presampled and dom_pts is not None:
+                    tcx, tcy, tcz = dom_pts[k]
                 else:
-                    gx = gy = gz = 0.0
-                mdx = gx - ox
-                mdy = gy - oy
-                mdz = gz - oz
+                    tcx = rp[k][0] + root_r * fade * rx
+                    tcy = rp[k][1] + root_r * fade * ry
+                    tcz = rp[k][2] + root_r * fade * rz
+                dcx = tcx - px
+                dcy = tcy - py
+                dcz = tcz - pz
+                w0 = (1.0 - lam) * (1.0 - lam)
+                w1 = 2.0 * lam * (1.0 - lam)
+                w2 = lam * lam
+                m0x, m0y, m0z = dcx * w0, dcy * w0, dcz * w0
+                m1x, m1y, m1z = dcx * w1, dcy * w1, dcz * w1
+                m2x, m2y, m2z = dcx * w2, dcy * w2, dcz * w2
                 # ribbon width direction: cross(tangent, radial dir)
                 wx = ty * uz - tz * uy
                 wy = tz * ux - tx * uz
@@ -1118,7 +1096,7 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
                 # vertex A (left), vertex B (right)
                 ring.append((px + wx * w, py + wy * w, pz + wz * w, ux * sx, uy, uz,
                              px - wx * w, py - wy * w, pz - wz * w, ux * sx, uy, uz,
-                             mdx, mdy, mdz))
+                             m0x, m0y, m0z, m1x, m1y, m1z, m2x, m2y, m2z))
                 c = rc[k]
                 shade = bright * (0.86 + 0.14 * lam)
                 r = int(max(0, min(255, round(c[0] * shade * 255))))
@@ -1129,8 +1107,10 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
                 a = ring[k]
                 pos.extend((a[0] * sx, a[1], a[2], a[6] * sx, a[7], a[8]))
                 nor.extend((a[3], a[4], a[5], a[9], a[10], a[11]))
-                # morph delta follows mirror X
-                morph.extend((a[12] * sx, a[13], a[14], a[12] * sx, a[13], a[14]))
+                # root / mid / tip morph deltas follow mirror X
+                morphs[0].extend((a[12] * sx, a[13], a[14], a[12] * sx, a[13], a[14]))
+                morphs[1].extend((a[15] * sx, a[16], a[17], a[15] * sx, a[16], a[17]))
+                morphs[2].extend((a[18] * sx, a[19], a[20], a[18] * sx, a[19], a[20]))
             for k in range(N - 1):
                 a0 = vbase + k * 2
                 a1 = a0 + 2
@@ -1141,7 +1121,7 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
                 ntris += 2
             vbase += N * 2
             nstr += 1
-    return pos, nor, bytes(col), idx, nstr, ntris, morph
+    return pos, nor, bytes(col), idx, nstr, ntris, morphs
 
 
 # ---------------------------------------------------------------------------
@@ -1542,7 +1522,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
             continue
         ha = build_hair_arrays(snap, hi, hair_density, hair_points,
                                hair_width_mm / 1000.0, mirror)
-        pos, nor, colb, inds, nstr, ntris, morph = ha
+        pos, nor, colb, inds, nstr, ntris, morphs = ha
         if not inds:
             continue
         mt = mats[h['mat']]
@@ -1560,11 +1540,17 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
             attrs['COLOR_0'] = gb.add_accessor(colb, 5121, len(colb) // 4, 'VEC4', 34962, normalized=True)
         ai = gb.add_accessor(inds.tobytes(), 5125, len(inds), 'SCALAR', 34963)
         prim = dict(attributes=attrs, indices=ai, material=gi, mode=4)
-        if morph and len(morph) == nvert * 3:
-            tmn = [min(morph[0::3]), min(morph[1::3]), min(morph[2::3])]
-            tmx = [max(morph[0::3]), max(morph[1::3]), max(morph[2::3])]
-            at = gb.add_accessor(morph.tobytes(), 5126, nvert, 'VEC3', None, (tmn, tmx))
-            prim['targets'] = [{'POSITION': at}]
+        if morphs:
+            targets = []
+            for mm in morphs:
+                if not mm or len(mm) != nvert * 3:
+                    continue
+                tmn = [min(mm[0::3]), min(mm[1::3]), min(mm[2::3])]
+                tmx = [max(mm[0::3]), max(mm[1::3]), max(mm[2::3])]
+                at = gb.add_accessor(mm.tobytes(), 5126, nvert, 'VEC3', None, (tmn, tmx))
+                targets.append({'POSITION': at})
+            if targets:
+                prim['targets'] = targets
         primitives.append(prim)
         counts['hair_systems'] += 1
         counts['hair_strands'] += nstr

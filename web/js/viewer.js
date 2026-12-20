@@ -528,8 +528,17 @@
     var mesh = hairMorphMeshes[name];
     if (!mesh || !mesh.morphTargetInfluences || !mesh.morphTargetInfluences.length) return;
     var ov = matOverrideOf(name);
+    var infl = mesh.morphTargetInfluences;
+    var root = ov && typeof ov.root === 'number' ? clamp(ov.root, 0, 1) : 0;
+    var mid = ov && typeof ov.mid === 'number' ? clamp(ov.mid, 0, 1) : 0;
     var tip = ov && typeof ov.tip === 'number' ? clamp(ov.tip, 0, 1) : 0;
-    mesh.morphTargetInfluences[0] = tip;
+    if (infl.length >= 3) {
+      infl[0] = root;
+      infl[1] = mid;
+      infl[2] = tip;
+    } else {
+      infl[0] = tip;
+    }
   }
   function applyAllHairMorph() {
     Object.keys(hairMorphMeshes).forEach(applyHairMorphFor);
@@ -623,7 +632,7 @@
       };
     }
     function edFmt(k, v) {
-      if (k === 'opacity' || k === 'tip') return Math.round(v * 100) + '%';
+      if (k === 'opacity' || k === 'root' || k === 'mid' || k === 'tip') return Math.round(v * 100) + '%';
       if (k === 'reflect') return v.toFixed(2) + '×';
       return v.toFixed(2);
     }
@@ -635,6 +644,8 @@
         roughness: ov && typeof ov.roughness === 'number' ? ov.roughness : b.roughness,
         metalness: ov && typeof ov.metalness === 'number' ? ov.metalness : b.metalness,
         reflect: ov && typeof ov.reflect === 'number' ? ov.reflect : 1,
+        root: ov && typeof ov.root === 'number' ? ov.root : 0,
+        mid: ov && typeof ov.mid === 'number' ? ov.mid : 0,
         tip: ov && typeof ov.tip === 'number' ? ov.tip : 0
       };
       Object.keys(vals).forEach(function (k) {
@@ -656,10 +667,11 @@
       if (Math.abs(me - b.metalness) > 0.0051) { ov.metalness = Math.round(me * 1000) / 1000; has = true; }
       var re = parseFloat(ctl.reflect.rg.value);
       if (Math.abs(re - 1) > 0.0251) { ov.reflect = Math.round(re * 1000) / 1000; has = true; }
-      if (ctl.tip) {
-        var tp = parseFloat(ctl.tip.rg.value);
-        if (tp > 0.0051) { ov.tip = Math.round(tp * 1000) / 1000; has = true; }
-      }
+      ['root', 'mid', 'tip'].forEach(function (k) {
+        if (!ctl[k]) return;
+        var hv = parseFloat(ctl[k].rg.value);
+        if (hv > 0.0051) { ov[k] = Math.round(hv * 1000) / 1000; has = true; }
+      });
       return has ? ov : null;
     }
 
@@ -717,6 +729,8 @@
       addEdRow('金属度', 'metalness', 0, 1, 0.01);
       addEdRow('反光强度', 'reflect', 0, 4, 0.05);
       if (hairMorphMeshes[e.name]) {
+        addEdRow('发根收拢', 'root', 0, 1, 0.05);
+        addEdRow('发中收拢', 'mid', 0, 1, 0.05);
         addEdRow('发尾收拢', 'tip', 0, 1, 0.05);
       }
       var foot = document.createElement('div');
@@ -772,7 +786,7 @@
         setMatEdStatus(e, '已恢复默认', 'ok');
         scheduleMatSave();
       });
-      ['opacity', 'roughness', 'metalness', 'reflect', 'tip'].forEach(function (k) {
+      ['opacity', 'roughness', 'metalness', 'reflect', 'root', 'mid', 'tip'].forEach(function (k) {
         if (!ctl[k]) return;
         ctl[k].rg.addEventListener('input', function () {
           var ov = readEditorOverride(e);
