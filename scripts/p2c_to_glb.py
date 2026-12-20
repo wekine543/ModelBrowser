@@ -852,6 +852,82 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     # clamp to the guide point count (that only produced the raw polyline).
     N = max(4, points)
     K = max(1, density)
+    # VaM's HairOpt shader blends the tessellated particles of the three
+    # guide strands belonging to each scalp triangle: every rendered strand
+    # is a barycentric mix of those guides, sampled up to
+    # dot(_Length, barycentric) of the guide length. Reproduce that here so
+    # curls form a filled lock instead of isolated ribbons.
+    def _raw_guide(s):
+        out = []
+        bi = s * P
+        for j in range(P):
+            q = parts[bi + j]
+            if not (math.isfinite(q[0]) and math.isfinite(q[1]) and math.isfinite(q[2])):
+                break
+            out.append((q[0], q[1], q[2], q[3], q[4], q[5]))
+        return out
+    raw_guides = [_raw_guide(s) for s in range(S)]
+    bary_guides = []
+    tris = []
+    me = snap['meshes'][h['mesh']] if 0 <= h['mesh'] < len(snap['meshes']) else None
+    if me and me.get('verts') and me.get('subs') and me['subs']:
+        idx_raw = me['subs'][0][1]
+        for ti in range(0, len(idx_raw) - 2, 3):
+            a, b, c = idx_raw[ti], idx_raw[ti + 1], idx_raw[ti + 2]
+            if a < len(raw_guides) and b < len(raw_guides) and c < len(raw_guides):
+                if len(raw_guides[a]) >= 2 and len(raw_guides[b]) >= 2 and len(raw_guides[c]) >= 2:
+                    tris.append((a, b, c))
+    if tris:
+        def _sample_idx(raw, t):
+            m = len(raw)
+            if m == 1:
+                q = raw[0]
+                return (q[0], q[1], q[2], q[3], q[4], q[5])
+            f = t * (m - 1)
+            i = int(f)
+            if i >= m - 1:
+                q = raw[m - 1]
+                return (q[0], q[1], q[2], q[3], q[4], q[5])
+            u = f - i
+            q0 = raw[i]
+            q1 = raw[i + 1]
+            return (q0[0] + (q1[0] - q0[0]) * u,
+                    q0[1] + (q1[1] - q0[1]) * u,
+                    q0[2] + (q1[2] - q0[2]) * u,
+                    q0[3] + (q1[3] - q0[3]) * u,
+                    q0[4] + (q1[4] - q0[4]) * u,
+                    q0[5] + (q1[5] - q0[5]) * u)
+        per_tri = max(1, int(round(S * K / float(len(tris)))))
+        for (ia, ib, ic) in tris:
+            ra, rb, rc = raw_guides[ia], raw_guides[ib], raw_guides[ic]
+            for _t in range(per_tri):
+                r1 = rng.random()
+                r2 = rng.random()
+                if r1 + r2 > 1.0:
+                    r1 = 1.0 - r1
+                    r2 = 1.0 - r2
+                r3 = 1.0 - r1 - r2
+                factor = 1.0
+                if length_choices:
+                    ls = (length_choices + length_choices)[:3]
+                    factor = r1 * ls[0] + r2 * ls[1] + r3 * ls[2]
+                    factor = max(0.02, min(1.0, factor))
+                pts_g = []
+                cols_g = []
+                for k in range(N):
+                    t = (k / (N - 1)) * factor
+                    qa = _sample_idx(ra, t)
+                    qb = _sample_idx(rb, t)
+                    qc = _sample_idx(rc, t)
+                    pts_g.append((r1 * qa[0] + r2 * qb[0] + r3 * qc[0],
+                                  r1 * qa[1] + r2 * qb[1] + r3 * qc[1],
+                                  r1 * qa[2] + r2 * qb[2] + r3 * qc[2]))
+                    cols_g.append((r1 * qa[3] + r2 * qb[3] + r3 * qc[3],
+                                   r1 * qa[4] + r2 * qb[4] + r3 * qc[4],
+                                   r1 * qa[5] + r2 * qb[5] + r3 * qc[5]))
+                bary_guides.append((pts_g, cols_g))
+        roots = [g[0][0] for g in bary_guides]
+        root_radii = [0.0] * len(bary_guides)
     halfw0 = max(0.00005, width_m * 0.5)
     pos = array.array('f')
     nor = array.array('f')
@@ -861,26 +937,46 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     nstr = 0
     ntris = 0
     tau = 2.0 * math.pi
-    for s in range(S):
-        root_rad = root_radii[s]
-        bi = s * P
-        pts = []
-        cols = []
-        for j in range(P):
-            p = parts[bi + j]
-            if not (math.isfinite(p[0]) and math.isfinite(p[1]) and math.isfinite(p[2])):
-                break
-            pts.append((p[0], p[1], p[2]))
-            cols.append((p[3], p[4], p[5]))
-        if len(pts) < 2:
-            continue
-        if length_choices:
-            max_len = length_choices[(s + hi) % len(length_choices)]
-            pts, cols = _trim_polyline(pts, cols, max_len)
+    if bary_guides:
+        work = [(True, g[0], g[1], 0.0) for g in bary_guides]
+    else:
+        work = []
+        for s in range(S):
+            root_rad = root_radii[s]
+            bi = s * P
+            pts = []
+            cols = []
+            for j in range(P):
+                p = parts[bi + j]
+                if not (math.isfinite(p[0]) and math.isfinite(p[1]) and math.isfinite(p[2])):
+                    break
+                pts.append((p[0], p[1], p[2]))
+                cols.append((p[3], p[4], p[5]))
             if len(pts) < 2:
                 continue
-        rp = _resample(pts, N)
-        rc = _resample_cols(cols, N)
+            if length_choices:
+                factor = length_choices[(s + hi) % len(length_choices)]
+                if math.isfinite(factor):
+                    factor = max(0.02, min(1.0, factor))
+                    if factor < 0.999:
+                        path_len = sum(math.dist(pts[k], pts[k + 1]) for k in range(len(pts) - 1))
+                        pts, cols = _trim_polyline(pts, cols, path_len * factor)
+                        if len(pts) < 2:
+                            continue
+            trimmed_len = sum(math.dist(pts[k], pts[k + 1]) for k in range(len(pts) - 1))
+            strand_spread = spread
+            if trimmed_len > 0:
+                strand_spread = min(spread, max(0.0015, trimmed_len * 0.12))
+            work.append((False, pts, cols, strand_spread))
+    for s in range(len(work)):
+        presampled, pts, cols, strand_spread = work[s]
+        root_rad = 0.0
+        if presampled:
+            rp = pts
+            rc = cols
+        else:
+            rp = _resample(pts, N)
+            rc = _resample_cols(cols, N)
         # frames per sample: tangent t, cross-section axes s1, s2
         frames = []
         for k in range(N):
@@ -910,12 +1006,19 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
             s2y = tz * s1x - tx * s1z
             s2z = tx * s1y - ty * s1x
             frames.append((tx, ty, tz, s1x, s1y, s1z, s2x, s2y, s2z))
-        for q in range(K):
-            ang = tau * (q + rng.random()) / K
+        sub_count = 1 if presampled else K
+        for q in range(sub_count):
+            ang = tau * (q + rng.random()) / max(1, sub_count)
             ca = math.cos(ang)
             sa = math.sin(ang)
-            rho = spread * (0.42 + 0.58 * rng.random())
-            wob_a = spread * rng.uniform(0.05, 0.22)
+            if presampled:
+                # barycentric strands already fill the scalp triangle; keep
+                # only a slight per-strand jitter for a natural fringe
+                rho = strand_spread * (0.02 + 0.05 * rng.random())
+                wob_a = strand_spread * rng.uniform(0.01, 0.04)
+            else:
+                rho = strand_spread * (0.42 + 0.58 * rng.random())
+                wob_a = strand_spread * rng.uniform(0.05, 0.22)
             wob_f = rng.uniform(1.0, 2.3)
             wob_p = rng.random() * tau
             bright = 0.60 + 0.30 * rng.random()
