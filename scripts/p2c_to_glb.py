@@ -786,15 +786,15 @@ def hair_length_weights(mt):
 
     HairOpt clips a strand at dot(_Length, barycentric) of its guide length, so
     a zero component is meaningful (that scalp corner contributes nothing) and
-    must stay in place instead of being dropped. Returns None when absent or
-    all zero (no clipping).
+    must stay in place instead of being dropped. Returns None only when the
+    vector is absent; an all-zero vector is returned as [0, 0, 0] so callers
+    treat the hair system as invisible (zero length).
     """
     lv = mt['vectors'].get('_Length')
     if not lv or len(lv) < 3:
         return None
-    w = [float(c) if isinstance(c, (int, float)) and math.isfinite(c) and c > 0 else 0.0
-         for c in lv[:3]]
-    return w if max(w) > 0 else None
+    return [float(c) if isinstance(c, (int, float)) and math.isfinite(c) and c > 0 else 0.0
+            for c in lv[:3]]
 
 
 def build_hair_arrays(snap, hi, density, points, width_m, mirror):
@@ -1570,7 +1570,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
             continue
         mt = mats[h['mat']]
         lw = hair_length_weights(mt)
-        if lw and max(lw) < HAIR_MIN_LENGTH_FRACTION:
+        if lw is not None and max(lw) < HAIR_MIN_LENGTH_FRACTION:
             log('头发 %d: _Length 过小（%s），按不可见跳过' %
                 (hi, '/'.join('%.3g' % x for x in lw)))
             continue
