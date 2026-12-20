@@ -218,8 +218,11 @@
         if (!o.isMesh) return;
         var ms = Array.isArray(o.material) ? o.material : [o.material];
         ms.forEach(function (m) {
-          if (m && 'envMapIntensity' in m)
-            m.envMapIntensity = envIntensity * ((m.userData && m.userData.__mbReflect) || 1);
+          if (m && 'envMapIntensity' in m) {
+            m.envMapIntensity = envIntensity *
+              ((m.userData && m.userData.__mbReflect) || 1) *
+              ((m.userData && m.userData.__mbReflectComp) || 1);
+          }
         });
       });
     }
@@ -539,10 +542,20 @@
     m.roughness = ov && typeof ov.roughness === 'number' ? clamp(ov.roughness, 0, 1) : base.roughness;
     m.metalness = ov && typeof ov.metalness === 'number' ? clamp(ov.metalness, 0, 1) : base.metalness;
     var reflect = ov && typeof ov.reflect === 'number' ? clamp(ov.reflect, 0, 4) : 1;
+    // Alpha blending multiplies the whole shaded colour by opacity, which
+    // would also dim reflections on translucent materials (plastic raincoat
+    // etc). Compensate only for the change from the model's own opacity so
+    // reflection strength stays independent of the opacity slider while the
+    // material's base look remains untouched.
+    var baseOpacity = clamp(base.opacity, 0, 1);
+    var comp = 1;
+    if (opacity <= 0.001) comp = 20;
+    else if (baseOpacity > 0.001) comp = Math.max(0.2, Math.min(20, baseOpacity / opacity));
     if (!m.userData) m.userData = {};
     m.userData.__mbReflect = reflect;
-    if ('envMapIntensity' in m) m.envMapIntensity = envIntensity * reflect;
-    if ('specularIntensity' in m) m.specularIntensity = base.specularIntensity * reflect;
+    m.userData.__mbReflectComp = comp;
+    if ('envMapIntensity' in m) m.envMapIntensity = envIntensity * reflect * comp;
+    if ('specularIntensity' in m) m.specularIntensity = base.specularIntensity * reflect * comp;
   }
   function captureHairMorph(root) {
     hairMorphMeshes = {};
@@ -794,7 +807,7 @@
       addEdRow('不透明度', 'opacity', 0, 1, 0.01);
       addEdRow('粗糙度', 'roughness', 0, 1, 0.01);
       addEdRow('金属度', 'metalness', 0, 1, 0.01);
-      addEdRow('反光强度', 'reflect', 0, 4, 0.05);
+      addEdRow('反光强度', 'reflect', 0, 4, 0.05).title = '反光强度（独立于不透明度）';
       if (hairMorphMeshes[e.name]) {
         addEdRow('发根', 'root', -1, 1, 0.05).title = '负值扩散 / 正值收拢';
         addEdRow('发中', 'mid', -1, 1, 0.05).title = '负值扩散 / 正值收拢';
