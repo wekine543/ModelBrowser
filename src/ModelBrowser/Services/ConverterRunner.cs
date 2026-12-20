@@ -70,6 +70,11 @@ public static class ConverterRunner
             psi.ArgumentList.Add("--hair-width");
             psi.ArgumentList.Add(settings.HairWidth.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture));
         }
+        if (settings.MaxTexSize > 0)
+        {
+            psi.ArgumentList.Add("--max-tex");
+            psi.ArgumentList.Add(settings.MaxTexSize.ToString());
+        }
         if (!settings.SmoothEdges) psi.ArgumentList.Add("--no-smooth");
         if (!settings.MirrorX) psi.ArgumentList.Add("--no-mirror");
         if (!settings.TexFlip) psi.ArgumentList.Add("--no-tex-flip");

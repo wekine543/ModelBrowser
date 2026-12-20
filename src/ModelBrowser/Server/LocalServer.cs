@@ -221,7 +221,7 @@ public sealed class LocalServer : IAsyncDisposable
                     AppSettingsStore.Save(candidate);
                     ServerLog("settings updated python=" + candidate.PythonPath + " browser=" + candidate.BrowserPath +
                               " hairDensity=" + candidate.HairDensity + " hairPoints=" + candidate.HairPoints +
-                              " hairWidth=" + candidate.HairWidth + " smooth=" + candidate.SmoothEdges + " mirror=" + candidate.MirrorX + " flip=" + candidate.TexFlip +
+                              " hairWidth=" + candidate.HairWidth + " maxTex=" + candidate.MaxTexSize + " smooth=" + candidate.SmoothEdges + " mirror=" + candidate.MirrorX + " flip=" + candidate.TexFlip +
                               " idle=" + candidate.ConvertIdleTimeoutSec + " max=" + candidate.ConvertMaxTimeoutSec +
                               " dataDir=" + candidate.DataDir);
                     await WriteJsonAsync(res, 200, BuildSettingsResponse());
@@ -577,6 +577,7 @@ public sealed class LocalServer : IAsyncDisposable
                 hairDensity = new[] { 1, 40 },
                 hairPoints = new[] { 4, 96 },
                 hairWidth = new[] { 0, 5 },
+                maxTexSize = new[] { 256, 8192 },
                 convertIdleTimeoutSec = new[] { 10, 3600 },
                 convertMaxTimeoutSec = new[] { 30, 7200 },
             },
@@ -661,6 +662,9 @@ public sealed class LocalServer : IAsyncDisposable
                     break;
                 case "hairWidth":
                     target.HairWidth = RequireDouble(v, "hairWidth", 0, 5);
+                    break;
+                case "maxTexSize":
+                    target.MaxTexSize = RequireInt(v, "maxTexSize", 256, 8192);
                     break;
                 case "mirrorX":
                     target.MirrorX = RequireBool(v, "mirrorX");

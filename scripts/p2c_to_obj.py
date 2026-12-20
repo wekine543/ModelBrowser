@@ -885,6 +885,7 @@ def usage():
     print('  --glb-only          只导出 GLB（跳过 OBJ / MTL / 贴图文件 / 网页查看器，供模型浏览器使用）')
     print('  --hair-density N    GLB 每根引导发束细分成多少根发丝（默认 10）')
     print('  --hair-points N     GLB 每根发丝沿长度的采样点数（默认 48；低于引导点数时会降采样，显折线）')
+    print('  --max-tex N         GLB 贴图最大边长（像素，默认不缩小；如 2048 把 4K 贴图缩到 2K，省显存）')
     print('  --no-smooth         关闭模型轮廓平滑（默认对皮肤/衣物做 Phong 细分，减少低模折线）')
     print('  --view-max-mb N      GLB 不超过该大小( MB )时内嵌进网页查看器（默认 96）')
     print('  --progress          额外输出 PROGRESS / OUTPUT_DIR 结构化行（供界面调用）')
@@ -936,6 +937,7 @@ def main(argv):
     smooth_edges = True
     hair_density = 10
     hair_points = 48
+    max_tex = 0
     view_max_mb = 96.0
     targets = []
     i = 0
@@ -989,6 +991,15 @@ def main(argv):
             if i + 1 >= len(argv):
                 raise SystemExit('参数 %s 缺少数量。' % a)
             hair_points = max(4, int(argv[i + 1]))
+            i += 2
+        elif a == '--max-tex':
+            if i + 1 >= len(argv):
+                raise SystemExit('参数 %s 缺少边长。' % a)
+            try:
+                max_tex = int(argv[i + 1])
+            except ValueError:
+                raise SystemExit('--max-tex 需要整数（像素）。')
+            max_tex = max(0, max_tex)
             i += 2
         elif a == '--view-max-mb':
             if i + 1 >= len(argv):
@@ -1053,6 +1064,7 @@ def main(argv):
             hair_density=hair_density, hair_points=hair_points,
             hair_width_mm=hair_width if hair_width else 0.45,
             smooth_edges=smooth_edges,
+            max_tex_size=max_tex,
             log=log,
             progress=(lambda d, t, lb: emit(d, t, lb)) if progress_on else None)
         lines = []
@@ -1165,6 +1177,7 @@ def main(argv):
             hair_density=hair_density, hair_points=hair_points,
             hair_width_mm=hair_width if hair_width else 0.45,
             smooth_edges=smooth_edges,
+            max_tex_size=max_tex,
             log=log, progress=glb_progress if progress_on else None)
         view_files = glbmod.install_viewer(out_dir, safe_base, glb_res['size'], view_max_mb, log)
 

@@ -17,6 +17,7 @@ import os
 import random
 import re
 import struct
+import sys
 import time
 import zlib
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -262,6 +263,63 @@ def _dxt_mean(data, w, h, dxt1):
 
 
 # ---------------------------------------------------------------------------
+# Texture downscaling (preview-friendly size cap)
+# ---------------------------------------------------------------------------
+def _half_rgba(data, w, h):
+    """2x box downscale: average each 2x2 pixel block, truncated per pass."""
+    nw = w >> 1
+    nh = h >> 1
+    words = memoryview(data).cast('I')
+    out = array.array('I', bytes(nw * nh * 4))
+    mask = 0xFEFEFEFE
+    for y in range(nh):
+        r0 = words[(2 * y) * w:(2 * y + 1) * w]
+        r1 = words[(2 * y + 1) * w:(2 * y + 2) * w]
+        oo = y * nw
+        for x in range(nw):
+            a = x << 1
+            p = ((r0[a] & mask) >> 1) + ((r0[a + 1] & mask) >> 1)
+            q = ((r1[a] & mask) >> 1) + ((r1[a + 1] & mask) >> 1)
+            out[oo + x] = ((p & mask) >> 1) + ((q & mask) >> 1)
+    return out.tobytes(), nw, nh
+
+
+def _resize_nearest(data, w, h, nw, nh):
+    out = bytearray(nw * nh * 4)
+    xs = [min(w - 1, int((x + 0.5) * w / nw)) * 4 for x in range(nw)]
+    for y in range(nh):
+        sy = min(h - 1, int((y + 0.5) * h / nh))
+        srow = sy * w * 4
+        o = y * nw * 4
+        for x in range(nw):
+            sx = xs[x]
+            out[o:o + 4] = data[srow + sx:srow + sx + 4]
+            o += 4
+    return bytes(out), nw, nh
+
+
+def downscale_rgba(data, w, h, max_side):
+    """Shrink RGBA to fit max_side on its longer edge (box filter for 2x steps).
+
+    Large 4K textures from "high" exports exceed WebGL memory budgets once a
+    whole model is visible at once; capping them keeps the preview viewer
+    stable while 2x/4x box filtering keeps mip-less detail clean.
+    """
+    if max_side <= 0 or (w <= max_side and h <= max_side):
+        return data, w, h
+    scale = max_side / float(max(w, h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    if sys.byteorder != 'little':
+        return _resize_nearest(data, w, h, nw, nh)
+    while w >= nw * 2 and h >= nh * 2 and w % 2 == 0 and h % 2 == 0 and h >= 2:
+        data, w, h = _half_rgba(data, w, h)
+    if w != nw or h != nh:
+        return _resize_nearest(data, w, h, nw, nh)
+    return data, w, h
+
+
+# ---------------------------------------------------------------------------
 # PNG encoding
 # ---------------------------------------------------------------------------
 def png_bytes(w, h, bpp, data, flip_rows):
@@ -292,9 +350,10 @@ def png_bytes(w, h, bpp, data, flip_rows):
 # Texture store for GLB (PNG bytes, alpha composition)
 # ---------------------------------------------------------------------------
 class GlbStore:
-    def __init__(self, p2c_dir, flip):
+    def __init__(self, p2c_dir, flip, max_tex=0):
         self.p2c_dir = p2c_dir
         self.flip = flip
+        self.max_tex = max_tex or 0
         self.raw = {}
         self.images = {}     # cache key -> png bytes (or None)
         self._stats = {}
@@ -353,6 +412,10 @@ class GlbStore:
                 rgba = bytes(b)
             else:
                 raise ValueError('unsupported texture format %s' % base.TF.get(fmt, fmt))
+            if self.max_tex > 0 and (w > self.max_tex or h > self.max_tex):
+                ow, oh = w, h
+                rgba, w, h = downscale_rgba(rgba, w, h, self.max_tex)
+                self.notes.append('texture %d resized %dx%d -> %dx%d' % (idx, ow, oh, w, h))
             t = dict(w=w, h=h, rgba=rgba, name=t0.get('name', ''), linear=t0.get('linear', False))
         except Exception as e:
             self.notes.append('texture %d skipped: %s' % (idx, e))
@@ -1443,9 +1506,9 @@ class GlbBuilder:
 _WORKER_STORE = None
 
 
-def _pool_init(p2c_dir, flip):
+def _pool_init(p2c_dir, flip, max_tex=0):
     global _WORKER_STORE
-    _WORKER_STORE = GlbStore(p2c_dir, flip)
+    _WORKER_STORE = GlbStore(p2c_dir, flip, max_tex)
 
 
 def _pool_task(task):
@@ -1491,10 +1554,11 @@ def _stats_candidates(mats, used_order):
 # ---------------------------------------------------------------------------
 def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
                hair_density=10, hair_points=48, hair_width_mm=0.45,
-               smooth_edges=True, smooth_levels=1, log=None, progress=None):
+               smooth_edges=True, smooth_levels=1, max_tex_size=0,
+               log=None, progress=None):
     t0 = time.time()
     log = log or (lambda s: None)
-    store = GlbStore(p2c_dir, tex_flip)
+    store = GlbStore(p2c_dir, tex_flip, max_tex_size)
     gb = GlbBuilder()
     meshes = snap['meshes']
     mats = snap['materials']
@@ -1568,7 +1632,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
             try:
                 if pool is None:
                     pool = ProcessPoolExecutor(max_workers=workers, initializer=_pool_init,
-                                               initargs=(p2c_dir, tex_flip))
+                                               initargs=(p2c_dir, tex_flip, max_tex_size))
                 futs = {pool.submit(_pool_task, t): i for i, t in enumerate(tasks)}
                 for fut in as_completed(futs):
                     i = futs[fut]

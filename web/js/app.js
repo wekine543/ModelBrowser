@@ -1049,7 +1049,7 @@
       var fields = {};
       var defaults = {
         setPythonPath: '', setBrowserPath: '', setDataDir: '',
-        setHairDensity: 10, setHairPoints: 48, setHairWidth: 0,
+        setHairDensity: 10, setHairPoints: 48, setHairWidth: 0, setMaxTexSize: 2048,
         setIdleTimeout: 300, setMaxTimeout: 900, setMirrorX: true, setTexFlip: true, setSmoothEdges: true
       };
       function num(id, value, attrs) {
@@ -1090,6 +1090,7 @@
         grid.appendChild(settingField('头发细分密度（每根引导发束的发丝数，1～40）', num('setHairDensity', s.hairDensity, { min: 1, max: 40, step: 1 })));
         grid.appendChild(settingField('发丝采样点数（4～96，越大越顺滑）', num('setHairPoints', s.hairPoints, { min: 4, max: 96, step: 1 })));
         grid.appendChild(settingField('发丝宽度 mm（0 = 自动）', num('setHairWidth', s.hairWidth, { min: 0, max: 5, step: 0.05 })));
+        grid.appendChild(settingField('贴图最大边长（像素，256～8192，越小越省显存）', num('setMaxTexSize', s.maxTexSize, { min: 256, max: 8192, step: 256 })));
         var smoothWrap = document.createElement('div');
         smoothWrap.className = 'set-field';
         smoothWrap.style.gridColumn = '1 / -1';
@@ -1198,15 +1199,16 @@
                 hairDensity: parseInt(fields.setHairDensity.value, 10),
                 hairPoints: parseInt(fields.setHairPoints.value, 10),
                 hairWidth: parseFloat(fields.setHairWidth.value),
+                maxTexSize: parseInt(fields.setMaxTexSize.value, 10),
                 smoothEdges: fields.setSmoothEdges.checked,
                 mirrorX: fields.setMirrorX.checked,
                 texFlip: fields.setTexFlip.checked,
                 convertIdleTimeoutSec: parseInt(fields.setIdleTimeout.value, 10),
                 convertMaxTimeoutSec: parseInt(fields.setMaxTimeout.value, 10)
               };
-              if (isNaN(payload.hairDensity) || isNaN(payload.hairPoints) ||
+              if (isNaN(payload.hairDensity) || isNaN(payload.hairPoints) || isNaN(payload.maxTexSize) ||
                   isNaN(payload.convertIdleTimeoutSec) || isNaN(payload.convertMaxTimeoutSec)) {
-                setModalError('请填写有效的整数（头发密度 / 采样点数 / 超时秒数）');
+                setModalError('请填写有效的整数（头发密度 / 采样点数 / 贴图边长 / 超时秒数）');
                 return;
               }
               if (isNaN(payload.hairWidth)) payload.hairWidth = 0;
