@@ -902,13 +902,14 @@
 
   var frames = 0;
   var thumbFrames = 0;
+  var lightingReady = false;
   function tick() {
     requestAnimationFrame(tick);
     controls.update();
     renderer.render(scene, camera);
     frames++;
     if (frames === 3) window.__MB_VIEWER_READY = true;
-    if (isThumb && modelLoaded) {
+    if (isThumb && modelLoaded && lightingReady) {
       thumbFrames++;
       if (thumbFrames >= 2) window.__THUMB_READY = true;
     }
@@ -917,7 +918,15 @@
 
   // ---- boot ---------------------------------------------------------------
   if (isThumb) {
-    applyConfig(BUILTIN);
+    // Thumbnails follow the same lighting priority as the viewer:
+    // model-specific > global default > builtin.
+    api('/api/models/' + encodeURIComponent(modelId) + '/lighting').then(function (res) {
+      applyLightingState(res);
+      lightingReady = true;
+    }).catch(function () {
+      applyConfig(BUILTIN);
+      lightingReady = true;
+    });
   } else {
     Promise.all([
       api('/api/models/' + encodeURIComponent(modelId)),
