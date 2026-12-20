@@ -431,7 +431,8 @@ def plan_material(m, store=None, hair_tint=None):
     raw = _vec4(vec, '_Color', (1.0, 1.0, 1.0, 1.0))
     # Unity material colours are sRGB; glTF factors are linear.
     col = [_srgb_to_linear(raw[0]), _srgb_to_linear(raw[1]), _srgb_to_linear(raw[2]), raw[3]]
-    spec_col = [_srgb_to_linear(c) for c in _vec4(vec, '_SpecColor', (1.0, 1.0, 1.0, 1.0))[:3]]
+    # _SpecColor is a linear specular reflectance factor.
+    spec_col = _vec4(vec, '_SpecColor', (1.0, 1.0, 1.0, 1.0))[:3]
 
     no_cull = 'NoCull' in shader
     double_sided = no_cull or ('Cull' not in shader)
@@ -453,10 +454,21 @@ def plan_material(m, store=None, hair_tint=None):
     rough = 0.06 if glass_shader else _roughness(m)
 
     if is_mask:
-        # Alpha cutout (cornea). Alpha comes from the main texture.
+        # Alpha cutout (cornea). Semi-transparent settings (Color.a < 1) are a
+        # glassy lens layer: keep them blended with alpha = tex.a * Color.a.
         cutoff = float(fl.get('_Cutoff', 0.3))
         if main_idx < 0:
             return dict(skip='alpha-mask material without texture')
+        if col[3] < 0.999:
+            scale = max(0.0, 1.0 + float(fl.get('_AlphaAdjust', 0.0)))
+            eff_a = max(0.0, min(1.0, col[3] * scale))
+            if eff_a <= 0.004:
+                return dict(skip='fully transparent (alpha %.3f)' % eff_a)
+            return dict(alpha_mode='BLEND', cutoff=0.0, color=[col[0], col[1], col[2], 1.0],
+                        double_sided=True, roughness=0.15,
+                        color_tex=dict(color_idx=main_idx, alpha_idx=main_idx, alpha_scale=eff_a),
+                        normal_tex=None, metallic=0.0,
+                        specular=dict(factor=1.0, color=[1.0, 1.0, 1.0]), normal_scale=1.0)
         return dict(alpha_mode='MASK', cutoff=max(0.01, min(0.99, cutoff)), color=col,
                     double_sided=True, roughness=rough,
                     color_tex=dict(color_idx=main_idx, alpha_idx=main_idx, alpha_scale=1.0),
@@ -484,6 +496,25 @@ def plan_material(m, store=None, hair_tint=None):
                     roughness=0.55, color_tex=color_tex, normal_tex=None,
                     metallic=0.0, specular=None, normal_scale=1.0)
 
+    # Specular-only glass shell (EyeReflection-1): _Color is fully transparent
+    # black and only _SpecColor/_Shininess drive reflections. Render it as a
+    # light transparent dielectric shell so catchlights appear on the eyes.
+    if glass_shader and col[3] <= 0.004 and main_idx < 0:
+        # Specular-only glass shell (e.g. EyeReflection): absolute reflectance
+        # comes from _SpecColor * _SpecInt, not the 4% dielectric default.
+        raw_spec = _vec4(vec, '_SpecColor', (1.0, 1.0, 1.0, 1.0))[:3]
+        spec_int = max(0.0, float(fl.get('_SpecInt', 1.0)) * (1.0 + float(fl.get('_SpecOffset', 0.0))))
+        shin_v = float(fl.get('_Shininess', 8.0))
+        rough = max(0.20, min(0.6, 0.86 - 0.1 * shin_v))
+        shell_alpha = 0.30
+        spec_rgb = [min(16.0, max(0.0, raw_spec[i] * spec_int / (0.04 * shell_alpha))) for i in range(3)]
+        if max(spec_rgb) < 0.2:
+            spec_rgb = [1.0, 1.0, 1.0]
+        return dict(alpha_mode='BLEND', cutoff=0.0, color=[0.0, 0.0, 0.0, shell_alpha],
+                    double_sided=True, roughness=rough, color_tex=None, normal_tex=None,
+                    metallic=0.0, specular=dict(factor=1.0, color=[round(c, 4) for c in spec_rgb]),
+                    normal_scale=1.0)
+
     if sep_alpha or is_transparent:
         # VaM transparent / separate-alpha family: diffuse = _Color * _MainTex,
         # alpha = _AlphaTex.a * (1 + _AlphaAdjust), gloss/specular from the
@@ -495,6 +526,8 @@ def plan_material(m, store=None, hair_tint=None):
         scale = max(0.0, 1.0 + adj)
         diff_off = float(fl.get('_DiffOffset', 0.0))
         diff_scale = max(0.0, 1.0 + diff_off)
+        main_stats = store.stats(main_idx) if (store is not None and main_idx >= 0) else None
+        main_lum = _luminance(main_stats[:3]) if main_stats is not None else None
         gloss_stats = store.stats(gloss_idx) if (store is not None and gloss_idx >= 0) else None
         spec_stats = store.stats(spec_idx) if (store is not None and spec_idx >= 0) else None
         alpha_stats = store.stats(alpha_idx) if (store is not None and alpha_idx >= 0) else None
@@ -503,44 +536,46 @@ def plan_material(m, store=None, hair_tint=None):
         if gloss_stats is not None:
             gloss = max(0.0, min(1.0, _luminance(gloss_stats[:3]) + float(fl.get('_GlossOffset', 0.0))))
         else:
-            gloss = max(0.0, min(1.0, 0.5 + float(fl.get('_GlossOffset', 0.0))))
+            gloss = max(0.0, min(1.0, 1.0 + float(fl.get('_GlossOffset', 0.0))))
         shin = max(0.0, min(1.0, (float(fl.get('_Shininess', 3.0)) - 2.0) / 6.0))
         glossy = max(0.0, min(1.0, 0.7 * gloss + 0.3 * shin))
-        rough = max(0.12, min(0.95, 1.0 - 0.85 * glossy))
+        rough = max(0.22, min(0.95, 1.0 - 0.9 * glossy))
 
         spec_eff = max(0.0, float(fl.get('_SpecInt', 1.0)) * (1.0 + float(fl.get('_SpecOffset', 0.0))))
-        # Only a fully killed diffuse (Diffuse Offset -1) is treated as metal;
-        # black glossy materials with strong tinted specular (earrings) keep a
-        # black base and get their gold glints from KHR_materials_specular.
-        metal = diff_off <= -0.9
+        # Materials that lean on reflections/IBL (_IBLFilter 0..1) get a
+        # proportionally stronger specular response.
+        spec_eff *= 1.0 + 2.0 * max(0.0, min(1.0, float(fl.get('_IBLFilter', 0.0))))
+        # VaM specular colour = _SpecColor * _SpecTex, intensity = _SpecInt *
+        # (1 + _SpecOffset); glTF default dielectric F0 is 0.04, so the KHR
+        # specular colour factor is spec_rgb * spec_eff (values > 1 are valid
+        # and represent the >4% highlights of glossy layers).
+        if spec_stats is not None:
+            spec_rgb = [spec_col[i] * spec_stats[i] for i in range(3)]
+        else:
+            spec_rgb = list(spec_col)
+        # No diffuse left (Diffuse Offset -1) or a black main texture whose
+        # only visible response is tinted specular (metal earrings, buckles):
+        # use the glTF metallic workflow, where baseColor is F0 reflectance.
+        metal = (diff_off <= -0.9 or
+                 (alpha_idx < 0 and main_idx >= 0 and main_lum is not None and
+                  main_lum < 0.01 and spec_eff >= 2.0))
         if metal:
-            # Diffuse Offset -1 removes the albedo and leaves tinted specular
-            # (metal buckles): glTF metallic workflow reproduces that look.
-            if spec_stats is not None:
-                base_rgb = [min(1.0, spec_col[i] * spec_stats[i]) for i in range(3)]
-            else:
-                base_rgb = [min(1.0, c) for c in spec_col]
+            base_rgb = [min(1.0, max(0.0, c)) for c in spec_rgb]
             if max(base_rgb) < 0.02:
                 base_rgb = [1.0, 1.0, 1.0]
+            mrough = max(0.12, min(0.7, rough * 0.8))
             return dict(alpha_mode='OPAQUE', cutoff=0.0,
                         color=[base_rgb[0], base_rgb[1], base_rgb[2], 1.0],
-                        double_sided=double_sided, roughness=rough,
+                        double_sided=double_sided, roughness=mrough,
                         color_tex=None, normal_tex=bump_idx if bump_idx >= 0 else None,
                         metallic=1.0, specular=None, normal_scale=1.0)
 
         tint_mul = [min(1.0, col[i] * diff_scale) for i in range(3)]
-        spec_tint = list(spec_col)
-        if spec_stats is not None:
-            smax = max(spec_stats[0], spec_stats[1], spec_stats[2], 1e-6)
-            spec_tint = [spec_tint[i] * min(1.0, spec_stats[i] / smax) for i in range(3)]
-            spec_eff *= max(0.0, min(1.0, 0.35 + 1.6 * _luminance(spec_stats[:3])))
-        spec_factor = max(0.0, min(1.0, spec_eff * 0.5))
         specular = None
-        if spec_factor > 0.02 and max(spec_tint) > 0.02:
-            boost = max(1.0, min(3.0, spec_eff * 0.35))
-            spec_color = [min(3.0, max(0.0, c * boost)) for c in spec_tint]
-            specular = dict(factor=round(spec_factor, 4),
-                            color=[round(c, 4) for c in spec_color])
+        if spec_eff > 0.02 and max(spec_rgb) > 0.005:
+            spec_color = [min(16.0, max(0.0, spec_rgb[i] * spec_eff)) for i in range(3)]
+            if max(spec_color) > 0.02:
+                specular = dict(factor=1.0, color=[round(c, 4) for c in spec_color])
         normal_tex = bump_idx if bump_idx >= 0 else None
 
         if alpha_idx >= 0:

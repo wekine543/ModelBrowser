@@ -2,7 +2,7 @@
 
 本地离线的 3D 模型库 + 查看器：把 VaM CUA 导出（`.assetbundle` + 同名 `.assetbundle.p2c`）和 `.glb` 收进一个数据文件夹，后台自动转换/入库并生成缩略图，用缩略图网格浏览、查找，点开即可查看并调节光照。
 
-- 当前进度：**M3 完成 + 0.4.4 发根散布 / 轮廓 / 头发平滑 / 材质与头皮修正**（M4 收尾待做）
+- 当前进度：**M3 完成 + 0.4.5 通用反光/透明映射（发根散布/轮廓/头皮等优化）**（M4 收尾待做）
 - 方案文档：[`开发设计文档.md`](开发设计文档.md)
 - 运行：双击 `publish\ModelBrowser.exe`（单文件，需要 .NET 8 WindowsDesktop 运行时；WebView2 运行时由系统 Edge 提供；转换需要本机 Python 3）
 
@@ -68,6 +68,23 @@
 | 回归（Preview_June） | 70.7 MB，约 28 秒 | 73.3 MB（补回 15 张法线等），约 42 秒；`m3/m2/api` 自测全过 |
 
 - 无需设置；已入库的旧模型重新导入并选择「替换已有」后生效。
+
+### 通用反光与透明映射（0.4.5）
+
+按 VaM 着色器族与材质参数统一映射（不依赖材质名，适用于所有 CUA 导出）：
+
+| 项 | 规则 |
+|---|---|
+| 颜色 | `_Color` 按 sRGB→线性作为基础色，`_SpecColor` 按线性高光反射率；`_DiffOffset` 缩放漫反射 |
+| 透明度 | alpha = 纹理 alpha（`_AlphaTex` 优先） × `_Color.a` × `(1+_AlphaAdjust)`；无 `_MainTex` 时保留 `_AlphaTex` 的 RGB 灰度细节；alpha 均值×倍率 ≥ 0.99 时按不透明输出，避免接缝混合杂点 |
+| 粗糙度 | `gloss = mean(_GlossTex 亮度) + _GlossOffset`（无贴图默认 1）；`shin = (_Shininess-2)/6`；`glossy = 0.7·gloss + 0.3·shin`；`roughness = clamp(1 - 0.9·glossy, 0.22, 0.95)` |
+| 高光 | `spec_rgb = _SpecColor × SpecTex`；`spec_eff = _SpecInt × (1+_SpecOffset) × (1+2·_IBLFilter)`；写入 `KHR_materials_specular`（`specularColorFactor = clamp(spec_rgb×spec_eff, ≤16)`） |
+| 金属 | `_DiffOffset ≤ -0.9`，或黑底 `_MainTex` + 强高光（无 alpha 贴图）→ 金属工作流：baseColor = `_SpecColor × SpecTex`、metallic=1 |
+| 玻璃/眼睛反光 | `Glass` 且 `_Color` 透明、无主贴图 → 透明高反壳（α=0.30，高光按 `_SpecColor×_SpecInt` 换算为绝对反射率）；`AlphaMask` 且 `_Color.a<1` → 半透明镜片（角膜/透镜） |
+| 头皮 | `MainSeparateAlphaLayerScalp`：`_MainTex` 彩绘 × 头发粒子平均色 + `_AlphaTex` 覆盖（×2） |
+
+- 效果：耳坠恢复浅金色金属（`_MainTex` 黑 + `_SpecTex` 金）；眼睛 `EyeReflection-1` 玻璃壳不再被跳过、角膜改半透明、`Eyes` 反射层按 `_IBLFilter` 增强，虹膜出现柔和反光；面部纹身按 `_SpecColor` 得到粉色高光、更接近原版。
+- 实测：`Girl` 48 draw / 122,663 顶点 / 231,504 + 975,720 三角面、63.0 MB、约 37 秒；`Preview_June` 1,367,754 三角面（+704，来自原先被跳过的玻璃眼球壳）、76.8 MB、约 43 秒；`m3/m2/api` 自测全过。
 
 ## 运行与调试
 
