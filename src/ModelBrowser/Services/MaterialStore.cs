@@ -153,9 +153,9 @@ public sealed class MaterialStore
                 Roughness = NormalizeField(v.Roughness, 0, 1, "roughness", out var e2),
                 Metalness = NormalizeField(v.Metalness, 0, 1, "metalness", out var e3),
                 Reflect = NormalizeField(v.Reflect, 0, 4, "reflect", out var e4),
-                Tip = NormalizeField(v.Tip, 0, 1, "tip", out var e5),
-                Root = NormalizeField(v.Root, 0, 1, "root", out var e6),
-                Mid = NormalizeField(v.Mid, 0, 1, "mid", out var e7),
+                Tip = NormalizeField(v.Tip, -1, 1, "tip", out var e5),
+                Root = NormalizeField(v.Root, -1, 1, "root", out var e6),
+                Mid = NormalizeField(v.Mid, -1, 1, "mid", out var e7),
             };
             var fieldError = e1.Length > 0 ? e1 : (e2.Length > 0 ? e2 : (e3.Length > 0 ? e3 :
                 (e4.Length > 0 ? e4 : (e5.Length > 0 ? e5 : (e6.Length > 0 ? e6 : e7)))));

@@ -529,9 +529,9 @@
     if (!mesh || !mesh.morphTargetInfluences || !mesh.morphTargetInfluences.length) return;
     var ov = matOverrideOf(name);
     var infl = mesh.morphTargetInfluences;
-    var root = ov && typeof ov.root === 'number' ? clamp(ov.root, 0, 1) : 0;
-    var mid = ov && typeof ov.mid === 'number' ? clamp(ov.mid, 0, 1) : 0;
-    var tip = ov && typeof ov.tip === 'number' ? clamp(ov.tip, 0, 1) : 0;
+    var root = ov && typeof ov.root === 'number' ? clamp(ov.root, -1, 1) : 0;
+    var mid = ov && typeof ov.mid === 'number' ? clamp(ov.mid, -1, 1) : 0;
+    var tip = ov && typeof ov.tip === 'number' ? clamp(ov.tip, -1, 1) : 0;
     if (infl.length >= 3) {
       infl[0] = root;
       infl[1] = mid;
@@ -632,7 +632,11 @@
       };
     }
     function edFmt(k, v) {
-      if (k === 'opacity' || k === 'root' || k === 'mid' || k === 'tip') return Math.round(v * 100) + '%';
+      if (k === 'opacity') return Math.round(v * 100) + '%';
+      if (k === 'root' || k === 'mid' || k === 'tip') {
+        var pc = Math.round(v * 100);
+        return (pc > 0 ? '+' : '') + pc + '%';
+      }
       if (k === 'reflect') return v.toFixed(2) + '×';
       return v.toFixed(2);
     }
@@ -651,7 +655,7 @@
       Object.keys(vals).forEach(function (k) {
         var c = e._ctl[k];
         if (!c) return;
-        var v = clamp(vals[k], 0, c.max);
+        var v = clamp(vals[k], c.min, c.max);
         c.rg.value = String(v);
         c.val.textContent = edFmt(k, v);
       });
@@ -670,7 +674,7 @@
       ['root', 'mid', 'tip'].forEach(function (k) {
         if (!ctl[k]) return;
         var hv = parseFloat(ctl[k].rg.value);
-        if (hv > 0.0051) { ov[k] = Math.round(hv * 1000) / 1000; has = true; }
+        if (Math.abs(hv) > 0.0051) { ov[k] = Math.round(hv * 1000) / 1000; has = true; }
       });
       return has ? ov : null;
     }
@@ -722,16 +726,17 @@
         var val = document.createElement('b');
         r.appendChild(lb); r.appendChild(rg); r.appendChild(val);
         ed.appendChild(r);
-        ctl[key] = { rg: rg, val: val, max: max };
+        ctl[key] = { rg: rg, val: val, min: min, max: max };
+        return r;
       }
       addEdRow('不透明度', 'opacity', 0, 1, 0.01);
       addEdRow('粗糙度', 'roughness', 0, 1, 0.01);
       addEdRow('金属度', 'metalness', 0, 1, 0.01);
       addEdRow('反光强度', 'reflect', 0, 4, 0.05);
       if (hairMorphMeshes[e.name]) {
-        addEdRow('发根收拢', 'root', 0, 1, 0.05);
-        addEdRow('发中收拢', 'mid', 0, 1, 0.05);
-        addEdRow('发尾收拢', 'tip', 0, 1, 0.05);
+        addEdRow('发根', 'root', -1, 1, 0.05).title = '负值扩散 / 正值收拢';
+        addEdRow('发中', 'mid', -1, 1, 0.05).title = '负值扩散 / 正值收拢';
+        addEdRow('发尾', 'tip', -1, 1, 0.05).title = '负值扩散 / 正值收拢';
       }
       var foot = document.createElement('div');
       foot.className = 'mp-ed-foot';
