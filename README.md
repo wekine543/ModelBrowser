@@ -1,0 +1,123 @@
+# ModelBrowser 模型浏览器
+
+本地离线的 3D 模型库 + 查看器：把 VaM CUA 导出（`.assetbundle` + 同名 `.assetbundle.p2c`）和 `.glb` 收进一个数据文件夹，后台自动转换/入库并生成缩略图，用缩略图网格浏览、查找，点开即可查看并调节光照。
+
+- 当前进度：**M3 完成：`.assetbundle` 转换导入队列（进度/取消/超时/重试）+ 设置**（M4 收尾待做）
+- 方案文档：[`开发设计文档.md`](开发设计文档.md)
+- 运行：双击 `publish\ModelBrowser.exe`（单文件，需要 .NET 8 WindowsDesktop 运行时；WebView2 运行时由系统 Edge 提供；转换需要本机 Python 3）
+
+## 使用
+
+1. 双击 `publish\ModelBrowser.exe`。数据目录默认在 exe 旁的 `data\`（可在「设置」里改，重启生效）。
+2. 把文件拖进窗口（可一次多个），或点「导入文件…」：
+   - **`.glb`**：直接入库并生成缩略图。
+   - **`.assetbundle`**（PersonToCUAMotion 导出）：必须是完整导出——同目录有 `<名称>.assetbundle.p2c\snapshot.p2cn`；只拖 `.assetbundle.p2c` 文件夹也可以，会自动配同名的 `.assetbundle`。后台调用 Python 转换出 GLB 再入库；原始 `.assetbundle/.p2c` 不复制进库。
+3. 右下角「导入队列」实时显示阶段：`排队中 → 转换 GLB（明细行/百分比进度条） → 写入模型库 → 生成缩略图 → 导入完成`；失败显示错误原因。进行中任务可点「取消」（会立即结束 Python 进程树并清理临时文件），失败/已取消任务可点「重试」。
+4. 再次拖入相同模型会弹窗询问「取消导入 / 替换已有」（保留原 id、名称和专属光照，只换模型并重生成缩略图）。
+5. 卡片悬停可重命名、重新生成缩略图、删除（整个模型文件夹送 Windows 回收站）。
+6. 顶栏「设置」可调：Python 路径（留空自动探测，显示当前生效路径）、头发细分密度（默认 10）、发丝采样点数（默认 16）、发丝宽度 mm（0=自动）、镜像 X 轴、贴图上下翻转、无进度超时（默认 300 秒）、最长时限（默认 900 秒）、缩略图浏览器路径、数据目录。设置保存在 `%LOCALAPPDATA%\ModelBrowser\settings.json`（可用环境变量 `MODELBROWSER_SETTINGS` 覆盖路径），保存后对下一次转换/截图立即生效；数据目录修改在下次启动生效。
+
+## M3 已实现
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 转换脚本迁入 | 完成 | `scripts\p2c_to_obj.py`、`scripts\p2c_to_glb.py`（来自 P2cConverter）；`p2c_to_obj.py` 新增 `--glb-only`：只导出 GLB（跳过 OBJ / MTL / 贴图写出 / 网页查看器），保留 `OUTPUT_DIR` / `PROGRESS` 协议与原项目行为不变 |
+| `.assetbundle` 导入 | 完成 | 队列任务先 `converting`（解析 `PROGRESS` 行驱动进度、`OUTPUT_DIR` 定位 GLB），再走 GLB 统计/判重/入库；`model.json.sourceType="p2c"`，名称取 `.assetbundle` 前缀 |
+| 转换进程管理 | 完成 | `ConverterRunner`：独立临时目录 `data\tmp\job-<id>\`；按设置的空闲超时 / 最长时限杀进程树；取消立即杀进程树；完整日志写 `data\logs\convert-<id>.log`；任何失败/取消/完成后清理临时目录；启动时清理超过 24 小时的 `job-*`/`thumb-*` |
+| 队列操作 | 完成 | `POST /api/import/jobs/<id>/cancel`（排队/重复等待直接取消并清理，转换中杀进程树）、`POST /api/import/jobs/<id>/retry`（失败/已取消重新入队） |
+| 设置 API/页面 | 完成 | `GET/POST /api/settings`：数值范围与路径校验（非法返回 400 中文原因）；返回当前生效/自动探测的 Python 与浏览器路径、数据目录待重启提示；前端模态框支持「恢复默认（仅填表）/取消/保存」与行内错误 |
+| 输入校验 | 完成 | `.assetbundle` 缺少 `.p2c\snapshot.p2cn` 立即失败并提示；`.p2c` 文件夹自动配对同名 `.assetbundle`，找不到则明确报错 |
+| 发布 | 完成 | `publish\` 含 `ModelBrowser.exe`、`web\`、`scripts\`（`PYTHONDONTWRITEBYTECODE=1`，运行时不在 scripts 里生成 `__pycache__`） |
+
+## 运行与调试
+
+```
+publish\ModelBrowser.exe                        # 正常启动（数据目录 = exe 旁 data\，或设置中的 dataDir）
+publish\ModelBrowser.exe --data=D:\some\dir     # 指定其他数据目录（优先于设置）
+python tests\api_selftest.py                    # M1 回归：库/查看页/光照（隔离临时目录）
+python tests\m2_selftest.py                     # M2：GLB 导入/统计/缩略图/重复/删除（隔离临时目录）
+python tests\m2_ui_selftest.py                  # M2 界面：CDP 驱动主页面（队列、卡片、弹窗全链路）
+python tests\m3_selftest.py                     # M3：设置校验/持久化、真实导出转换全链路、重复/取消/重试
+python tests\m3_ui_selftest.py                  # M3 界面：设置模态框 + 转换队列进度/取消/重试按钮（CDP）
+python tests\seed_sample.py                     # 重建 publish\data 的演示模型 Preview_June
+```
+
+- `tests\m3_selftest.py` / `m3_ui_selftest.py` 默认使用 `C:\Users\wekine\Desktop\Preview_June\Preview_June.assetbundle`（可用 `--export PATH` 指定其他 PersonToCUAMotion 导出）。
+- 各测试通过 `MODELBROWSER_SETTINGS` 指向临时设置文件，不改动 `%LOCALAPPDATA%` 里的真实设置。
+- 查看页路由：`/view/<id>`；缩略图模式：`/view/<id>?thumb=1`（固定 720×900 与内置默认光照）。
+- 本地服务仅绑定 `127.0.0.1` 随机端口；页面注入会话令牌，所有 `/api/*` 无令牌返回 401。
+- 若 WebView2 子进程在受限启动器/沙箱里立即崩溃（`ProcessFailed`），外壳会自动用 `--no-sandbox --disable-gpu` 重建一次 WebView2 并重载；正常桌面双击不走该分支。
+- 日志：`data\logs\shell.log`（外壳/拖放/桥接）、`data\logs\server.log`（库/光照/导入/转换/缩略图摘要）、`data\logs\convert-<jobId>.log`（转换脚本完整输出）。关闭窗口会取消进行中的转换/缩略图并结束子进程树。
+
+## 自测结果（2026-12-20）
+
+`tests\m3_selftest.py`（真实 `Preview_June.assetbundle`，默认头发参数，转换约 31 秒）：
+
+```
+PASS  health stage=M3 version=0.4.0-m3
+PASS  settings defaults, detected python=python.exe browser=chrome.exe
+PASS  settings POST persists to disk, 11 invalid payloads -> 400, auth enforced
+PASS  dataDir change reports pending (restart required)
+PASS  .assetbundle without .p2c and lone .p2c folder fail with clear errors
+PASS  missing conversion script -> failed '找不到转换脚本：scripts\p2c_to_obj.py'
+PASS  real export converted in 31.2s: progress=81 events, statuses -> ready, temp cleaned
+PASS  model.json p2c name=Preview_June tris=455168 bytes=35624532 thumbnail 720x900 sha ok
+PASS  .p2c folder pairs with sibling .assetbundle; cancel cleans temp
+PASS  converted duplicate pauses, cancel keeps 1 model and cleans temp
+PASS  running conversion cancelled in 0.3s, temp cleaned
+PASS  retry converted + replaced existing model (same id, lighting preserved)
+PASS  settings and p2c model persist across restart
+ALL M3 SELFTESTS PASSED
+```
+
+`tests\m3_ui_selftest.py`（headless Chrome CDP，桥接桩 + 真实导出）：
+
+```
+PASS  library page loaded with bridge stub
+PASS  settings modal shows defaults + detected paths
+PASS  invalid setting shows inline error: 字段 hairDensity 超出范围（1～40）
+PASS  settings saved from modal -> API + disk updated
+PASS  reset fills defaults without saving; cancel keeps saved settings
+PASS  converting row shows stage/label/percent/cancel: GLB 网格 1/46 | 1 / 82 · 1%
+PASS  .assetbundle conversion -> ready + VaM card with thumbnail: VaM274,420 三角面·26.9 MB
+PASS  cancel from queue -> cancelled row + retry button, temp cleaned
+M3 UI SELFTEST PASS
+```
+
+回归：`tests\api_selftest.py`（M1，14 项）、`tests\m2_selftest.py`（M2，9 项）、`tests\m2_ui_selftest.py`（M2 界面，8 项）在 M3 版本上全部通过。
+
+截图：`docs\m3-main.png`（转换完成后的 VaM 卡片与队列）、`docs\m3-settings.png`（设置模态框）。
+
+## 目录
+
+```
+scripts\
+  p2c_to_obj.py                 PersonToCUAMotion 快照解析 + --glb-only（只导出 GLB）
+  p2c_to_glb.py                  GLB 导出（PBR 材质、头发细分）
+src\ModelBrowser\
+  Program.cs                    入口、--data=、读取设置里的 dataDir、退出时释放服务
+  AppSettings.cs                设置模型 + %LOCALAPPDATA%\ModelBrowser\settings.json 读写/清洗
+  Shell\MainForm.cs             WebView2 宿主、消息桥、原生文件框、拖放日志、崩溃自动降级
+  Server\LocalServer.cs         路由、静态页与 /view/<id>、令牌校验、全部 API（含 /api/settings）
+  Services\AtomicFile.cs        原子写 JSON
+  Services\LibraryStore.cs      扫描 data\models、模型摘要、重命名
+  Services\LightingStore.cs     光照配置读写、校验、优先级解析
+  Services\GlbInspector.cs      GLB JSON 块统计
+  Services\ImportService.cs     GLB/assetbundle 导入队列、转换调度、取消/重试、判重、缩略图队列
+  Services\ConverterRunner.cs   调用 Python 转换、解析 PROGRESS/OUTPUT_DIR、超时与进程树清理
+  Services\PythonLocator.cs     Python 3 定位与可用性检测
+  Services\ThumbnailService.cs  headless 截图（独立临时目录、取消/超时、重试）
+  Services\RecycleBin.cs        SHFileOperationW 送回收站
+  Services\BrowserLocator.cs    Chrome / Edge 定位（支持设置路径）
+web\
+  index.html / css\app.css / js\app.js        模型库主页 + 导入队列（进度/取消/重试）+ 设置模态框
+  viewer.html / js\viewer.js                  查看页（光照/材质面板、缩略图模式）
+  libs\three.min.js, GLTFLoader.js, OrbitControls.js
+tests\
+  api_selftest.py、m2_selftest.py、m2_ui_selftest.py    M1/M2 回归
+  m3_selftest.py、m3_ui_selftest.py                     M3 后端/界面自测
+  seed_sample.py                                        生成 publish\data 的演示模型
+publish\ModelBrowser.exe + web\ + scripts\
+data\tmp\sample.glb             开发期测试夹具（Preview_June GLB）
+docs\                           m0~m3 截图
+```
