@@ -731,7 +731,7 @@ public sealed class ImportService : IAsyncDisposable
             for (var attempt = 1; attempt <= 2; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
-                res = await ThumbnailService.CaptureAsync(url, outPng, work, 720, 900, 15000, 60000, ct);
+                res = await ThumbnailService.CaptureAsync(url, outPng, work, 720, 900, 60000, ct);
                 if (res.Ok) break;
                 _log?.Invoke("thumbnail attempt " + attempt + " failed for " + modelId + ": " + res.Error);
                 if (attempt < 2) await Task.Delay(400, ct);

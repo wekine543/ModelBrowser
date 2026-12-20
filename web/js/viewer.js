@@ -904,15 +904,24 @@
   var thumbFrames = 0;
   var lightingReady = false;
   function tick() {
+    if (isThumb) {
+      // Stop drawing once the thumbnail frames are ready.
+      if (window.__THUMB_READY) return;
+      requestAnimationFrame(tick);
+      if (!modelLoaded || !lightingReady) return;
+      controls.update();
+      renderer.render(scene, camera);
+      frames++;
+      if (frames === 3) window.__MB_VIEWER_READY = true;
+      thumbFrames++;
+      if (thumbFrames >= 2) window.__THUMB_READY = true;
+      return;
+    }
     requestAnimationFrame(tick);
     controls.update();
     renderer.render(scene, camera);
     frames++;
     if (frames === 3) window.__MB_VIEWER_READY = true;
-    if (isThumb && modelLoaded && lightingReady) {
-      thumbFrames++;
-      if (thumbFrames >= 2) window.__THUMB_READY = true;
-    }
   }
   tick();
 

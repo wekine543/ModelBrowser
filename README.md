@@ -42,6 +42,12 @@
 | 实测（Preview_June） | 455,168 → 1,367,050 三角面（模型 203,330 + 头发 1,163,720）；GLB 35.6 → 67.4 MB；转换 23.4 → 约 25～27 秒；缩略图 720×900 正常 |
 | 回退 | 设置关闭「曲面平滑」+ 发丝采样点数 16，转换为 `--no-smooth --hair-points 16`，实测输出与旧版一致：455,168 三角面 / 35,624,532 字节 |
 
+### 缩略图耗时（0.4.2）
+
+- 旧实现强制 SwiftShader 软件渲染并用 `--virtual-time-budget=15000` 等页面结束才截图，70 MB 模型约 9.4～10.2 秒。
+- 现改为 headless Chrome + DevTools 协议：GPU 优先（失败自动回退 SwiftShader），页面置 `window.__THUMB_READY` 后立即截图，就绪后停止渲染循环；同模型实测约 **3.1～3.3 秒**。
+- 单文件发布修正：`web`、`scripts` 显式 `ExcludeFromSingleFile=true`，避免 `three.min.js` 被打进 exe 而发布目录缺文件。
+
 ## 运行与调试
 
 ```
