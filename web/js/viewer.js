@@ -472,6 +472,7 @@
   var matPanelEntries = null;
   var hairMorphMeshes = {};
   var pendingOpenName = null;
+  var hideFlashTimer = 0;
   var MAT_GROUPS = ['头发', '皮肤', '衣服', '五官', '其他'];
   var matSaveTimer = 0;
   var matSaveSeq = 0;
@@ -1304,6 +1305,34 @@
           refreshCount();
           persistHidden();
           renderStateBar();
+          // Reveal the material that was just hidden: expand panel/group,
+          // clear the filter, scroll it into view and flash-highlight the row.
+          var panel = $('matPanel');
+          if (panel && panel.classList.contains('collapsed')) {
+            panel.classList.remove('collapsed');
+            $('mpToggle').textContent = '−';
+            viewerCfg.collapsed = false;
+            scheduleSave();
+          }
+          var q = $('mpSearch');
+          if (q && q.value.trim()) { q.value = ''; q.oninput(); }
+          if (e._groupEl && e._groupEl.classList.contains('collapsed')) {
+            e._groupEl.classList.remove('collapsed');
+            if (e._groupArrow) e._groupArrow.textContent = '▾';
+          }
+          entries.forEach(function (x) { x._row.classList.remove('hide-flash'); });
+          e._row.classList.add('hide-flash');
+          if (hideFlashTimer) clearTimeout(hideFlashTimer);
+          var flashRow = e._row;
+          hideFlashTimer = setTimeout(function () {
+            flashRow.classList.remove('hide-flash');
+            hideFlashTimer = 0;
+          }, 2800);
+          try {
+            e._row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          } catch (err) {
+            try { e._row.scrollIntoView(true); } catch (err2) { /* ignore */ }
+          }
           return e.short;
         }
         return '';
