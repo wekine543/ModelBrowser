@@ -350,10 +350,11 @@ def png_bytes(w, h, bpp, data, flip_rows):
 # Texture store for GLB (PNG bytes, alpha composition)
 # ---------------------------------------------------------------------------
 class GlbStore:
-    def __init__(self, p2c_dir, flip, max_tex=0):
+    def __init__(self, p2c_dir, flip, max_tex=0, keep_tex=None):
         self.p2c_dir = p2c_dir
         self.flip = flip
         self.max_tex = max_tex or 0
+        self.keep_tex = set(keep_tex or ())  # texture indices kept at full size (skin)
         self.raw = {}
         self.images = {}     # cache key -> png bytes (or None)
         self._stats = {}
@@ -412,7 +413,7 @@ class GlbStore:
                 rgba = bytes(b)
             else:
                 raise ValueError('unsupported texture format %s' % base.TF.get(fmt, fmt))
-            if self.max_tex > 0 and (w > self.max_tex or h > self.max_tex):
+            if self.max_tex > 0 and idx not in self.keep_tex and (w > self.max_tex or h > self.max_tex):
                 ow, oh = w, h
                 rgba, w, h = downscale_rgba(rgba, w, h, self.max_tex)
                 self.notes.append('texture %d resized %dx%d -> %dx%d' % (idx, ow, oh, w, h))
@@ -1506,9 +1507,9 @@ class GlbBuilder:
 _WORKER_STORE = None
 
 
-def _pool_init(p2c_dir, flip, max_tex=0):
+def _pool_init(p2c_dir, flip, max_tex=0, keep_tex=()):
     global _WORKER_STORE
-    _WORKER_STORE = GlbStore(p2c_dir, flip, max_tex)
+    _WORKER_STORE = GlbStore(p2c_dir, flip, max_tex, keep_tex)
 
 
 def _pool_task(task):
@@ -1559,6 +1560,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
     t0 = time.time()
     log = log or (lambda s: None)
     store = GlbStore(p2c_dir, tex_flip, max_tex_size)
+    skin_tex = ()
     gb = GlbBuilder()
     meshes = snap['meshes']
     mats = snap['materials']
@@ -1598,6 +1600,22 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         # particle colours are bright relative to the shaded surface; scale a bit
         hair_tint = [min(1.0, c * 0.8) for c in mean]
 
+    # Skin keeps its original texture resolution; the size cap only shrinks
+    # everything else (clothes, hair/eyes/makeup, props).
+    if max_tex_size > 0:
+        keep = set()
+        for mi in used_order:
+            m = mats[mi]
+            if material_group_hint(m.get('name', ''), m.get('shader', '')) != '皮肤':
+                continue
+            for entry in m.get('textures') or ():
+                ti = entry[1] if len(entry) > 1 else -1
+                if isinstance(ti, int) and ti >= 0:
+                    keep.add(ti)
+        if keep:
+            skin_tex = tuple(sorted(keep))
+            store.keep_tex = set(skin_tex)
+
     # ---- worker pool (texture decode/png, stats, hair) ---------------------
     pool = None
     pool_broken = False
@@ -1632,7 +1650,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
             try:
                 if pool is None:
                     pool = ProcessPoolExecutor(max_workers=workers, initializer=_pool_init,
-                                               initargs=(p2c_dir, tex_flip, max_tex_size))
+                                               initargs=(p2c_dir, tex_flip, max_tex_size, skin_tex))
                 futs = {pool.submit(_pool_task, t): i for i, t in enumerate(tasks)}
                 for fut in as_completed(futs):
                     i = futs[fut]
