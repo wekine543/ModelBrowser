@@ -9,12 +9,13 @@ public sealed class ViewerStateItem
     public List<string> Visible { get; set; } = new();
 }
 
-/// <summary>Per-model viewer UI state: hidden materials, saved visibility states, panel fold.</summary>
+/// <summary>Per-model viewer UI state: hidden materials, saved visibility states, panel fold, hair physics tuning.</summary>
 public sealed class ViewerStateData
 {
     public List<string> Hidden { get; set; } = new();
     public List<ViewerStateItem> States { get; set; } = new();
     public bool Collapsed { get; set; }
+    public HairConfig? Hair { get; set; }
 }
 
 /// <summary>Outcome of pasting copied visibility states onto another model.</summary>
@@ -85,7 +86,7 @@ public sealed class ViewerStateStore
         lock (_gate)
         {
             var path = ModelPath(id);
-            if (clean!.Hidden.Count == 0 && clean.States.Count == 0 && !clean.Collapsed)
+            if (clean!.Hidden.Count == 0 && clean.States.Count == 0 && !clean.Collapsed && clean.Hair == null)
             {
                 if (File.Exists(path)) File.Delete(path);
             }
@@ -184,7 +185,7 @@ public sealed class ViewerStateStore
             {
                 current.States = merged;
                 var path = ModelPath(id);
-                if (merged.Count == 0 && current.Hidden.Count == 0 && !current.Collapsed)
+                if (merged.Count == 0 && current.Hidden.Count == 0 && !current.Collapsed && current.Hair == null)
                 {
                     if (File.Exists(path)) File.Delete(path);
                 }
@@ -230,7 +231,13 @@ public sealed class ViewerStateStore
             if (e2.Length > 0) { error = "状态「" + name + "」" + e2; return false; }
             states.Add(new ViewerStateItem { Name = name, Visible = vis });
         }
-        normalized = new ViewerStateData { Hidden = hidden, States = states, Collapsed = raw.Collapsed };
+        normalized = new ViewerStateData
+        {
+            Hidden = hidden,
+            States = states,
+            Collapsed = raw.Collapsed,
+            Hair = raw.Hair == null ? null : HairConfig.Normalize(raw.Hair)
+        };
         return true;
     }
 

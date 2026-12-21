@@ -933,6 +933,78 @@ def _trim_polyline(pts, cols, max_len):
 # the scalp). The root radius follows the local guide spacing; going past half
 # the nearest-neighbour distance makes neighbouring tufts overlap so the part
 # line is covered by strands rather than showing bare scalp.
+# Synthetic physics bones for hair: representative chain bundles per hair
+# system, each a bone sequence along its centreline, parented to the head.
+# More chains keep neighbouring tufts independent; more bones per chain let a
+# contact at the tip bend only the lower part of a strand.
+HAIR_BONE_CHAINS_MAX = 48
+HAIR_BONES_PER_CHAIN = 12
+
+
+def _resample_chain_joints(pts, count):
+    """Resample a polyline to `count` joints evenly spaced by arc length."""
+    m = len(pts)
+    if m == 0:
+        return [(0.0, 0.0, 0.0)] * count
+    if m == 1:
+        return [pts[0]] * count
+    cum = [0.0]
+    for i in range(1, m):
+        cum.append(cum[-1] + math.dist(pts[i - 1], pts[i]))
+    total = cum[-1]
+    if total < 1e-6:
+        return [pts[0]] * count
+    out = []
+    j = 0
+    for c in range(count):
+        target = total * (c / (count - 1) if count > 1 else 0.0)
+        while j < m - 2 and cum[j + 1] < target:
+            j += 1
+        seg = cum[j + 1] - cum[j]
+        t = (target - cum[j]) / seg if seg > 1e-12 else 0.0
+        t = max(0.0, min(1.0, t))
+        a = pts[j]
+        b = pts[j + 1]
+        out.append((a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t))
+    return out
+
+
+def _cluster_chains(roots, max_chains):
+    """Greedy farthest-point clustering of strand roots -> (assignment, count)."""
+    n = len(roots)
+    if n == 0:
+        return [], 0
+    if n <= max_chains:
+        return list(range(n)), n
+    seeds = [0]
+    dmin = [math.dist(roots[i], roots[0]) for i in range(n)]
+    while len(seeds) < max_chains:
+        nxt = max(range(n), key=lambda i: dmin[i])
+        if dmin[nxt] <= 1e-9:
+            break
+        seeds.append(nxt)
+        r = roots[nxt]
+        for i in range(n):
+            d = math.dist(roots[i], r)
+            if d < dmin[i]:
+                dmin[i] = d
+    assign = []
+    for i in range(n):
+        ri = roots[i]
+        best = 0
+        bd = 1e18
+        for si, sidx in enumerate(seeds):
+            rs = roots[sidx]
+            d = (ri[0] - rs[0]) ** 2 + (ri[1] - rs[1]) ** 2 + (ri[2] - rs[2]) ** 2
+            if d < bd:
+                bd = d
+                best = si
+        assign.append(best)
+    return assign, len(seeds)
+
+
 HAIR_ROOT_SPACING_FRAC = 1.15
 HAIR_ROOT_MAX_FRAC = 0.75
 HAIR_ROOT_MAX = 0.011
@@ -1116,6 +1188,16 @@ def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror):
     # clamp to the guide point count (that only produced the raw polyline).
     N = max(4, points)
     K = max(1, density)
+    # VaM's HairOpt tessellates every guide triangle according to the
+    # material's own _TessFactor.x. Sparse guide sets (curly side locks, top
+    # layers, baby hairs) depend on that tessellation to read as filled hair;
+    # with only a dozen ribbons per scalp triangle they show up as thin wire
+    # scribbles over the skin. Boost those systems so they fill like the
+    # original while the main hair keeps its density.
+    tess_boost = 3 if S < 250 else 1
+    if tess_boost > 1:
+        K = K * tess_boost
+        N = min(N, 40)
     # VaM's HairOpt shader blends the tessellated particles of the three
     # guide strands belonging to each scalp triangle: every rendered strand
     # is a barycentric mix of those guides, sampled up to
@@ -1201,6 +1283,8 @@ def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror):
                 bary_guides.append((pts_g, cols_g, dom_g))
         roots = [g[0][0] for g in bary_guides]
         root_radii = [0.0] * len(bary_guides)
+    if tess_boost > 1:
+        width_m = width_m * 1.6
     halfw0 = max(0.00005, width_m * 0.5)
     pos = array.array('f')
     nor = array.array('f')
@@ -1242,14 +1326,77 @@ def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror):
             if trimmed_len > 0:
                 strand_spread = min(spread, max(0.0015, trimmed_len * 0.12))
             work.append((False, pts, cols, strand_spread, root_rad, None))
+    # ---- synthetic hair-bone chains (SpringBone) ---------------------------
+    # Cluster the rendered strands by root position into at most B-chain
+    # bundles. Each cluster gets one averaged centreline resampled to
+    # HAIR_BONES_PER_CHAIN joints; every ribbon vertex is skinned to the two
+    # nearest joints along its cluster chain by arc length, so the chain
+    # carries the strand from root to tip and a tip contact bends only the
+    # lower joints.
+    B = HAIR_BONES_PER_CHAIN
+    work_rp = []
+    work_rc = []
+    work_roots = []
+    for wi in range(len(work)):
+        presampled_w, pts_w, cols_w, _ssp, _rr, _dom = work[wi]
+        if presampled_w:
+            rp_w, rc_w = pts_w, cols_w
+        else:
+            rp_w = _resample(pts_w, N)
+            rc_w = _resample_cols(cols_w, N)
+        work_rp.append(rp_w)
+        work_rc.append(rc_w)
+        work_roots.append(rp_w[0] if rp_w else (0.0, 0.0, 0.0))
+    chain_assign, chain_count = _cluster_chains(work_roots, HAIR_BONE_CHAINS_MAX)
+    chain_members = [[] for _ in range(chain_count)]
+    for wi, ci in enumerate(chain_assign):
+        chain_members[ci].append(wi)
+    chain_joints = []
+    for ci in range(chain_count):
+        mem = chain_members[ci]
+        inv = 1.0 / max(1, len(mem))
+        avg = []
+        for k in range(N):
+            ax = ay = az = 0.0
+            for wi in mem:
+                q = work_rp[wi][k]
+                ax += q[0]
+                ay += q[1]
+                az += q[2]
+            avg.append((ax * inv, ay * inv, az * inv))
+        chain_joints.append(_resample_chain_joints(avg, B))
+    chain_joints_export = [[[q[0] * sx, q[1], q[2]] for q in cj] for cj in chain_joints]
+    hair_joints_arr = array.array('H')
+    hair_weights_arr = bytearray()
+    chain_wtable = []
+    for ci in range(chain_count):
+        table = []
+        for k in range(N):
+            u = k / (N - 1) if N > 1 else 0.0
+            f = u * (B - 1)
+            b0 = int(f)
+            if b0 < 0:
+                b0 = 0
+            elif b0 > B - 2:
+                b0 = B - 2
+            b1 = b0 + 1
+            w1b = int(round((f - b0) * 255.0))
+            if w1b < 0:
+                w1b = 0
+            elif w1b > 255:
+                w1b = 255
+            if b1 == b0:
+                w1b = 0
+            w0b = 255 - w1b
+            table.append((ci * B + b0, ci * B + b1, w0b, w1b))
+        chain_wtable.append(table)
+
     for s in range(len(work)):
         presampled, pts, cols, strand_spread, root_rad, dom_pts = work[s]
-        if presampled:
-            rp = pts
-            rc = cols
-        else:
-            rp = _resample(pts, N)
-            rc = _resample_cols(cols, N)
+        rp = work_rp[s]
+        rc = work_rc[s]
+        chain_id = chain_assign[s] if chain_assign else 0
+        wtable = chain_wtable[chain_id] if chain_wtable else None
         # frames per sample: tangent t, cross-section axes s1, s2
         frames = []
         for k in range(N):
@@ -1366,6 +1513,11 @@ def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror):
                 g = int(max(0, min(255, round(c[1] * shade * 255))))
                 b = int(max(0, min(255, round(c[2] * shade * 255))))
                 col += bytes((r, g, b, 255, r, g, b, 255))
+            if wtable is not None:
+                for k in range(N):
+                    jb0, jb1, w0b, w1b = wtable[k]
+                    hair_joints_arr.extend((jb0, jb1, 0, 0, jb0, jb1, 0, 0))
+                    hair_weights_arr.extend((w0b, w1b, 0, 0, w0b, w1b, 0, 0))
             for k in range(N):
                 a = ring[k]
                 pos.extend((a[0] * sx, a[1], a[2], a[6] * sx, a[7], a[8]))
@@ -1384,7 +1536,14 @@ def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror):
                 ntris += 2
             vbase += N * 2
             nstr += 1
-    return pos, nor, bytes(col), idx, nstr, ntris, morphs
+    hair_rig = dict(
+        bonesPerChain=B,
+        chains=[dict(system=hi, chain=ci, bones=B, joints=chain_joints_export[ci])
+                for ci in range(chain_count)],
+        joints=hair_joints_arr,
+        weights=bytes(hair_weights_arr),
+    )
+    return pos, nor, bytes(col), idx, nstr, ntris, morphs, hair_rig
 
 
 # ---------------------------------------------------------------------------
@@ -2436,6 +2595,12 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
 
     # ---- hair --------------------------------------------------------------
     hair_stats = []
+    # Hair bones are appended to the skin joints after the body bones (and the
+    # optional static bone): record their names/rest positions in the same
+    # order the local joint indices are assigned.
+    hair_joint_base = (skin_data['nb'] + (1 if static_used else 0)) if skinned else 0
+    hair_bones_meta = []
+    hair_bone_positions = []
     for hi in range(len(snap.get('hair') or [])):
         tick('GLB 头发 %d/%d' % (hi + 1, nhair))
         h = snap['hair'][hi]
@@ -2451,7 +2616,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         if ha is None:
             ha = build_hair_arrays(snap, hi, hair_density, hair_points,
                                    hair_width_mm / 1000.0, mirror)
-        pos, nor, colb, inds, nstr, ntris, morphs = ha
+        pos, nor, colb, inds, nstr, ntris, morphs, hair_rig = ha
         if not inds:
             continue
         plan = dict(alpha_mode='OPAQUE', cutoff=0.0, color=[1.0, 1.0, 1.0, 1.0],
@@ -2466,13 +2631,29 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
             attrs['NORMAL'] = gb.add_accessor(nor.tobytes(), 5126, len(nor) // 3, 'VEC3', 34962)
         if colb:
             attrs['COLOR_0'] = gb.add_accessor(colb, 5121, len(colb) // 4, 'VEC4', 34962, normalized=True)
+        sys_joint_base = hair_joint_base
         if skinned:
-            # Hair particles follow the head bone in the VaM plugin.
-            hj = skin_data['head_idx']
-            hj_bytes = array.array('H', [hj, 0, 0, 0]) * nvert
-            hw_bytes = array.array('f', [1.0, 0.0, 0.0, 0.0]) * nvert
-            attrs['JOINTS_0'] = gb.add_accessor(hj_bytes.tobytes(), 5123, nvert, 'VEC4', 34962)
-            attrs['WEIGHTS_0'] = gb.add_accessor(hw_bytes.tobytes(), 5126, nvert, 'VEC4', 34962)
+            if hair_rig is not None and len(hair_rig['joints']) >= nvert * 4:
+                gj = array.array('H', (sys_joint_base + int(v) for v in hair_rig['joints']))
+                attrs['JOINTS_0'] = gb.add_accessor(gj.tobytes(), 5123, nvert, 'VEC4', 34962)
+                attrs['WEIGHTS_0'] = gb.add_accessor(hair_rig['weights'], 5121, nvert, 'VEC4', 34962, normalized=True)
+            else:
+                # Fallback: hair particles follow the head bone.
+                hj = skin_data['head_idx']
+                hj_bytes = array.array('H', [hj, 0, 0, 0]) * nvert
+                hw_bytes = array.array('f', [1.0, 0.0, 0.0, 0.0]) * nvert
+                attrs['JOINTS_0'] = gb.add_accessor(hj_bytes.tobytes(), 5123, nvert, 'VEC4', 34962)
+                attrs['WEIGHTS_0'] = gb.add_accessor(hw_bytes.tobytes(), 5126, nvert, 'VEC4', 34962)
+        if hair_rig is not None:
+            for cmeta in hair_rig['chains']:
+                sys_i = int(cmeta['system'])
+                chain_i = int(cmeta['chain'])
+                nb_c = int(cmeta['bones'])
+                hair_bones_meta.append(dict(system=sys_i, chain=chain_i, bones=nb_c,
+                                            joints=cmeta['joints']))
+                for b_i, jp in enumerate(cmeta['joints']):
+                    hair_bone_positions.append(('hair%02d_c%02d_b%d' % (sys_i, chain_i, b_i), jp))
+                hair_joint_base += nb_c
         ai = gb.add_accessor(inds.tobytes(), 5125, len(inds), 'SCALAR', 34963)
         prim = dict(attributes=attrs, indices=ai, material=gi, mode=4)
         if morphs:
@@ -2504,6 +2685,11 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         # 供查看页把其他旧格式模型的动作重定向到本模型（仅需父子关系）
         nodes[0]['extras'] = {'mbRig': {'bones': [str(b) for b in bones],
                                         'parents': [int(p) for p in skin_data['parents']]}}
+        if hair_bone_positions:
+            nodes[0]['extras']['mbHair'] = {
+                'bonesPerChain': HAIR_BONES_PER_CHAIN,
+                'chains': hair_bones_meta,
+            }
     scene_nodes = [0]
     gltf_skins = None
     animations = []
@@ -2533,6 +2719,16 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
             joints.append(len(nodes) - 1)
             ibm_flat.extend((1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
                              0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
+        for hname, hpos in hair_bone_positions:
+            nodes.append(dict(name=hname,
+                              translation=[round(hpos[0], 7), round(hpos[1], 7), round(hpos[2], 7)],
+                              rotation=[0.0, 0.0, 0.0, 1.0],
+                              scale=[1.0, 1.0, 1.0]))
+            scene_nodes.append(len(nodes) - 1)
+            joints.append(len(nodes) - 1)
+            ibm_flat.extend((1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                             0.0, 0.0, 1.0, 0.0,
+                             round(-hpos[0], 7), round(-hpos[1], 7), round(-hpos[2], 7), 1.0))
         ibm_acc = gb.add_accessor(array.array('f', ibm_flat).tobytes(), 5126, len(joints), 'MAT4')
         gltf_skins = [dict(joints=joints, inverseBindMatrices=ibm_acc)]
         nodes[0]['skin'] = 0

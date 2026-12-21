@@ -137,6 +137,7 @@
       states: (viewerCfg.states && viewerCfg.states[modelId]) || [],
       collapsed: !!viewerCfg.collapsed
     };
+    if (hairSystem) payload.hair = hairCfg;
     api('/api/models/' + encodeURIComponent(modelId) + '/viewer-state', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -328,6 +329,758 @@
         !!MOTION_LIMB[name.slice(1)]);
   }
 
+  // ---- hair physics: synthetic hair bones, SpringBone sequential chains ----
+  // The GLB exporter parents short bone chains to the head (node names
+  // hairNN_cXX_bY, rest joints in nodes[0].extras.mbHair) and skins the hair
+  // ribbons to the two nearest joints along each chain. Long back-hanging
+  // chains are simulated with a root -> tip sequential Verlet solver
+  // (velocity + gravity + rest-direction stiffness, body collider push-out,
+  // segment length projection, constraint velocity feedback); short styled
+  // locks (bangs / side locks) keep their shape and trail the head with an
+  // underdamped angular + translation lag so they sway without dropping onto
+  // the face. All tuning is saved per model in viewer.json (hair field).
+  var hairSystem = null;
+  var hairPhysicsOn = true;
+  var HAIR_STEP = 1 / 120;
+  var HAIR_MAX_SUBSTEPS = 4;
+  var HAIR_HANG_INIT_DOWN = 0.55;
+  var HAIR_ROOT_INIT_SEGS = 2;
+  var HAIR_AIR_DRAG = 1.4;
+  var HAIR_STIFF_MAX = 0.3;
+  var HAIR_STIFF_BASE = 38;
+  var HAIR_CONSTRAINT_FEEDBACK = 0.92;
+  var HAIR_DEFAULTS = { gravity: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
+  var hairCfg = { gravity: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
+  var _hv1 = new THREE.Vector3();
+  var _hv2 = new THREE.Vector3();
+  var _hv3 = new THREE.Vector3();
+  var _hv4 = new THREE.Vector3();
+  var _hv5 = new THREE.Vector3();
+  var _hc1 = new THREE.Vector3();
+  var _hq1 = new THREE.Quaternion();
+  var _hq2 = new THREE.Quaternion();
+  var _hqW = new THREE.Quaternion();
+
+  function hairClamp(v, lo, hi, fb) {
+    v = parseFloat(v);
+    if (!isFinite(v)) v = fb;
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  // Reflect hairCfg into the sliders + value labels.
+  function syncHairCfgUi() {
+    var map = [
+      ['hpGravity', 'hpGravityVal', hairCfg.gravity, 2, false],
+      ['hpAir', 'hpAirVal', hairCfg.air, 2, false],
+      ['hpCollide', 'hpCollideVal', hairCfg.collide, 0, true],
+      ['hpRoot', 'hpRootVal', hairCfg.root, 0, true],
+      ['hpMid', 'hpMidVal', hairCfg.mid, 0, true],
+      ['hpTip', 'hpTipVal', hairCfg.tip, 0, true],
+      ['hpSwing', 'hpSwingVal', hairCfg.swing, 2, false]
+    ];
+    for (var i = 0; i < map.length; i++) {
+      var inp = $(map[i][0]), lab = $(map[i][1]), v = map[i][2];
+      if (inp) inp.value = String(v);
+      if (lab) lab.textContent = map[i][4] ? (Math.round(v) + '%') : (v.toFixed(map[i][3]) + '×');
+    }
+  }
+
+  function normalizeHairCfg(src) {
+    src = src || {};
+    hairCfg.gravity = hairClamp(src.gravity, 0, 3, 1.0);
+    hairCfg.air = hairClamp(src.air, 0, 4, 1.0);
+    hairCfg.root = hairClamp(src.root, 0, 100, 12);
+    hairCfg.mid = hairClamp(src.mid, 0, 100, 5);
+    hairCfg.tip = hairClamp(src.tip, 0, 100, 0);
+    hairCfg.swing = hairClamp(src.swing, 0, 2, 1.0);
+    hairCfg.collide = hairClamp(src.collide, 0, 100, 25);
+  }
+
+  function hairBoneRecord(o) {
+    return {
+      obj: o, restP: o.position.clone(), restQ: o.quaternion.clone(),
+      dq: new THREE.Quaternion(), invDq: new THREE.Quaternion()
+    };
+  }
+
+  function clearHairSystem() {
+    hairSystem = null;
+    if ($('hpRow')) $('hpRow').hidden = true;
+  }
+
+  // Body colliders riding on the skeleton. Torso / shoulder / hip hulls are
+  // fitted to the model's real clothed body meshes (material names Shoulders /
+  // Torso / Hips) so hair is not shoved away from a slim body by an oversized
+  // generic capsule; headings and arms stay fixed capsules. A small 12 mm skin
+  // margin keeps ribbons from clipping into the body when they rest on it.
+  function buildHairColliders(root, bones) {
+    var cols = [], animBones = [];
+    var head = bones.head, chest = bones.chest, hip = bones.hip;
+    if (!head) return null;
+    var dist = head.restP.distanceTo((hip || chest || head).restP);
+    var scale = Math.max(0.5, Math.min(2.0, dist / 0.553));
+    function addAnim(b) { if (b && animBones.indexOf(b) < 0) animBones.push(b); }
+    function addSphere(ra, p, r) {
+      addAnim(ra);
+      cols.push({ kind: 0, a: ra, ao: p.clone().sub(ra.restP), r: r, rpa: p.clone(), pa: new THREE.Vector3() });
+    }
+    function addCapsule(ra, pa, rb, pb, r) {
+      addAnim(ra); addAnim(rb);
+      cols.push({
+        kind: 1, a: ra, ao: pa.clone().sub(ra.restP), b: rb, bo: pb.clone().sub(rb.restP),
+        r: r, rpa: pa.clone(), rpb: pb.clone(), pa: new THREE.Vector3(), pb: new THREE.Vector3()
+      });
+    }
+    function addEllipsoid(ra, c, rx, ry, rz) {
+      addAnim(ra);
+      cols.push({
+        kind: 2, a: ra, ao: c.clone().sub(ra.restP), rx: rx, ry: ry, rz: rz, r: Math.min(rx, ry, rz),
+        rpa: c.clone(), pa: new THREE.Vector3()
+      });
+    }
+    var hp = head.restP;
+    var cx = chest ? chest.restP.x : hp.x;
+    if (bones.lShldr && bones.rShldr) {
+      var mid = (bones.lShldr.restP.x + bones.rShldr.restP.x) * 0.5;
+      cx = chest ? (mid + chest.restP.x) * 0.5 : mid;
+    }
+    var fit = { shZ: null, shR: null, chest: null, hip: null };
+    try {
+      var sy = chest ? chest.restP.y + 0.156 * scale : 0;
+      var shMinZ = Infinity, shMaxZ = -Infinity, shN = 0;
+      var cMin = [Infinity, Infinity, Infinity], cMax = [-Infinity, -Infinity, -Infinity], cN = 0;
+      var hMin = [Infinity, Infinity, Infinity], hMax = [-Infinity, -Infinity, -Infinity], hN = 0;
+      root.traverse(function (o) {
+        if (!o.isMesh || !o.geometry || !o.material) return;
+        if (o.userData && (o.userData.__mbOverlay || o.userData.__mbHair)) return;
+        var mats = Array.isArray(o.material) ? o.material : [o.material];
+        var mname = '';
+        for (var mi = 0; mi < mats.length; mi++) mname += ' ' + ((mats[mi] && mats[mi].name) || '');
+        var cls = /shoulder/i.test(mname) ? 1 : (/torso/i.test(mname) ? 2 : (/hips/i.test(mname) ? 3 : 0));
+        if (!cls) return;
+        var pos = o.geometry.attributes && o.geometry.attributes.position;
+        if (!pos || !pos.count) return;
+        o.updateWorldMatrix(true, false);
+        var mw = o.matrixWorld;
+        var ident = mw && mw.elements[0] === 1 && mw.elements[5] === 1 && mw.elements[10] === 1 &&
+          mw.elements[12] === 0 && mw.elements[13] === 0 && mw.elements[14] === 0;
+        var stride = pos.count > 20000 ? 2 : 1;
+        for (var i = 0; i < pos.count; i += stride) {
+          var vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+          if (!ident) {
+            _hv1.set(vx, vy, vz).applyMatrix4(mw);
+            vx = _hv1.x; vy = _hv1.y; vz = _hv1.z;
+          }
+          if (cls === 1) {
+            if (vy >= sy - 0.06 * scale && vy <= sy + 0.06 * scale) {
+              if (vz < shMinZ) shMinZ = vz;
+              if (vz > shMaxZ) shMaxZ = vz;
+              shN++;
+            }
+          } else if (cls === 2 && chest) {
+            if (vy >= chest.restP.y - 0.06 * scale && vy <= chest.restP.y + 0.17 * scale) {
+              if (vx < cMin[0]) cMin[0] = vx; if (vx > cMax[0]) cMax[0] = vx;
+              if (vy < cMin[1]) cMin[1] = vy; if (vy > cMax[1]) cMax[1] = vy;
+              if (vz < cMin[2]) cMin[2] = vz; if (vz > cMax[2]) cMax[2] = vz;
+              cN++;
+            }
+          } else if (cls === 3 && hip) {
+            if (vy >= hip.restP.y - 0.16 * scale && vy <= hip.restP.y + 0.06 * scale) {
+              if (vx < hMin[0]) hMin[0] = vx; if (vx > hMax[0]) hMax[0] = vx;
+              if (vy < hMin[1]) hMin[1] = vy; if (vy > hMax[1]) hMax[1] = vy;
+              if (vz < hMin[2]) hMin[2] = vz; if (vz > hMax[2]) hMax[2] = vz;
+              hN++;
+            }
+          }
+        }
+      });
+      if (shN >= 50 && shMaxZ > shMinZ) {
+        fit.shZ = (shMinZ + shMaxZ) * 0.5;
+        fit.shR = Math.max(0.05 * scale, Math.min(0.125 * scale, (shMaxZ - shMinZ) * 0.5 * 1.05));
+      }
+      if (cN >= 200) {
+        var cr = [(cMax[0] - cMin[0]) * 0.5 * 1.03, (cMax[1] - cMin[1]) * 0.5 * 1.03, (cMax[2] - cMin[2]) * 0.5 * 1.03];
+        fit.chest = {
+          c: [(cMin[0] + cMax[0]) * 0.5, (cMin[1] + cMax[1]) * 0.5, (cMin[2] + cMax[2]) * 0.5],
+          r: [Math.max(0.07 * scale, Math.min(0.22 * scale, cr[0])),
+              Math.max(0.06 * scale, Math.min(0.20 * scale, cr[1])),
+              Math.max(0.07 * scale, Math.min(0.22 * scale, cr[2]))]
+        };
+      }
+      if (hN >= 200) {
+        var hr = [(hMax[0] - hMin[0]) * 0.5 * 1.03, (hMax[1] - hMin[1]) * 0.5 * 1.03, (hMax[2] - hMin[2]) * 0.5 * 1.03];
+        fit.hip = {
+          c: [(hMin[0] + hMax[0]) * 0.5, (hMin[1] + hMax[1]) * 0.5, (hMin[2] + hMax[2]) * 0.5],
+          r: [Math.max(0.07 * scale, Math.min(0.24 * scale, hr[0])),
+              Math.max(0.06 * scale, Math.min(0.20 * scale, hr[1])),
+              Math.max(0.07 * scale, Math.min(0.24 * scale, hr[2]))]
+        };
+      }
+    } catch (e) { /* fall back to generic hulls */ }
+    addEllipsoid(head,
+      new THREE.Vector3(hp.x, hp.y + 0.058 * scale, hp.z + 0.004 * scale),
+      0.099 * scale, 0.105 * scale, 0.095 * scale);
+    if (chest) {
+      if (fit.chest) {
+        addEllipsoid(chest,
+          new THREE.Vector3(fit.chest.c[0], fit.chest.c[1], fit.chest.c[2]),
+          fit.chest.r[0], fit.chest.r[1], fit.chest.r[2]);
+      } else {
+        addCapsule(chest,
+          new THREE.Vector3(cx, chest.restP.y - 0.056 * scale, chest.restP.z + 0.029 * scale),
+          chest,
+          new THREE.Vector3(cx, chest.restP.y + 0.139 * scale, chest.restP.z + 0.029 * scale),
+          0.148 * scale);
+      }
+      if (bones.lShldr && bones.rShldr) {
+        var sy2 = chest.restP.y + 0.156 * scale;
+        var sz2 = fit.shZ != null ? fit.shZ : chest.restP.z - 0.011 * scale;
+        var sr2 = fit.shR != null ? fit.shR : 0.133 * scale;
+        addCapsule(chest,
+          new THREE.Vector3(bones.rShldr.restP.x, sy2, sz2),
+          chest,
+          new THREE.Vector3(bones.lShldr.restP.x, sy2, sz2),
+          sr2);
+      }
+    }
+    if (hip) {
+      if (chest) {
+        addCapsule(hip,
+          new THREE.Vector3(cx, hip.restP.y - 0.014 * scale, chest.restP.z + 0.029 * scale),
+          chest,
+          new THREE.Vector3(cx, chest.restP.y - 0.036 * scale, chest.restP.z + 0.029 * scale),
+          0.12 * scale);
+      }
+      if (fit.hip) {
+        addEllipsoid(hip,
+          new THREE.Vector3(fit.hip.c[0], fit.hip.c[1], fit.hip.c[2]),
+          fit.hip.r[0], fit.hip.r[1], fit.hip.r[2]);
+      } else {
+        addCapsule(hip,
+          new THREE.Vector3(cx, hip.restP.y - 0.079 * scale, hip.restP.z - 0.017 * scale),
+          hip,
+          new THREE.Vector3(cx, hip.restP.y + 0.026 * scale, hip.restP.z + 0.003 * scale),
+          0.15 * scale);
+      }
+    }
+    function armCapsule(a, b, r) {
+      if (bones[a] && bones[b]) addCapsule(bones[a], bones[a].restP.clone(), bones[b], bones[b].restP.clone(), r * scale);
+    }
+    armCapsule('lShldr', 'lForeArm', 0.058);
+    armCapsule('rShldr', 'rForeArm', 0.058);
+    armCapsule('lForeArm', 'lHand', 0.048);
+    armCapsule('rForeArm', 'rHand', 0.048);
+    // Skin margin so ribbons do not visibly clip into the body at rest.
+    var pad = 0.012 * scale;
+    for (var pc = 0; pc < cols.length; pc++) {
+      var pcol = cols[pc];
+      if (pcol.kind === 2) {
+        pcol.rx += pad; pcol.ry += pad; pcol.rz += pad;
+        pcol.r = Math.min(pcol.rx, pcol.ry, pcol.rz);
+      } else {
+        pcol.r += pad;
+      }
+    }
+    return { cols: cols, animBones: animBones, scale: scale };
+  }
+
+  function hairCollidePoint(p, hs, ch, j, acc) {
+    var cols = hs.colliders;
+    var reff = ch.reff[j];
+    var ox = p.x, oy = p.y, oz = p.z;
+    for (var it = 0; it < 3; it++) {
+      var moved = false;
+      for (var c = 0; c < cols.length; c++) {
+        var re = reff[c];
+        if (re <= 1e-4) continue;
+        var col = cols[c];
+        if (col.kind === 0) {
+          _hv4.copy(p).sub(col.pa);
+          var d = _hv4.length();
+          if (d < re) {
+            if (d < 1e-6) _hv4.set(0, 0, 1); else _hv4.multiplyScalar(1 / d);
+            p.copy(col.pa).addScaledVector(_hv4, re);
+            moved = true;
+          }
+        } else if (col.kind === 2) {
+          // ellipsoid: normalized distance in the anchor bone's rest frame
+          _hv4.copy(p).sub(col.pa).applyQuaternion(col.a.invDq);
+          var nx = _hv4.x / col.rx, ny = _hv4.y / col.ry, nz = _hv4.z / col.rz;
+          var n = Math.sqrt(nx * nx + ny * ny + nz * nz);
+          if (n < re) {
+            if (n < 1e-6) { nx = 0; ny = 0; nz = -1; n = 1; }
+            var f = re / n;
+            _hv4.set(nx * f * col.rx, ny * f * col.ry, nz * f * col.rz)
+              .applyQuaternion(col.a.dq).add(col.pa);
+            p.copy(_hv4);
+            moved = true;
+          }
+        } else {
+          _hv4.copy(col.pb).sub(col.pa);
+          var l2 = _hv4.lengthSq();
+          var t = l2 > 1e-12 ? _hv3.copy(p).sub(col.pa).dot(_hv4) / l2 : 0;
+          if (t < 0) t = 0; else if (t > 1) t = 1;
+          _hv3.copy(col.pa).addScaledVector(_hv4, t);
+          _hv4.copy(p).sub(_hv3);
+          var dd = _hv4.length();
+          if (dd < re) {
+            if (dd < 1e-6) _hv4.set(0, 0, 1); else _hv4.multiplyScalar(1 / dd);
+            p.copy(_hv3).addScaledVector(_hv4, re);
+            moved = true;
+          }
+        }
+      }
+      if (!moved) break;
+    }
+    if (acc) {
+      acc.x += p.x - ox;
+      acc.y += p.y - oy;
+      acc.z += p.z - oz;
+    }
+  }
+
+  // Collision-only relaxation for styled chains and for physics-off poses.
+  function hairProjectChain(hs, ch) {
+    var n = ch.rest.length;
+    var pass, j;
+    for (pass = 0; pass < 2; pass++) {
+      for (j = 1; j < n; j++) hairCollidePoint(ch.cur[j], hs, ch, j);
+      for (j = 1; j < n; j++) {
+        _hv1.copy(ch.cur[j]).sub(ch.cur[j - 1]);
+        var dl = _hv1.length();
+        if (dl > 1e-9) _hv1.multiplyScalar(1 / dl);
+        else _hv1.copy(ch.seg[j - 1].tdir);
+        ch.cur[j].copy(ch.cur[j - 1]).addScaledVector(_hv1, ch.seg[j - 1].len);
+      }
+    }
+    for (j = 1; j < n; j++) hairCollidePoint(ch.cur[j], hs, ch, j);
+  }
+
+  function writeHairBones() {
+    var hs = hairSystem;
+    if (!hs) return;
+    for (var ci = 0; ci < hs.chains.length; ci++) {
+      var ch = hs.chains[ci];
+      var n = ch.rest.length;
+      for (var j = 0; j < n; j++) {
+        var b = ch.bones[j];
+        if (!b) continue;
+        b.position.copy(ch.cur[j]);
+        if (j < n - 1) {
+          _hv1.copy(ch.rest[j + 1]).sub(ch.rest[j]);
+          if (_hv1.lengthSq() > 1e-12) _hv1.normalize(); else _hv1.set(0, -1, 0);
+          _hv2.copy(ch.cur[j + 1]).sub(ch.cur[j]);
+          if (_hv2.lengthSq() > 1e-12) _hv2.normalize(); else _hv2.copy(_hv1);
+        } else {
+          _hv1.copy(ch.rest[j]).sub(ch.rest[j - 1]);
+          if (_hv1.lengthSq() > 1e-12) _hv1.normalize(); else _hv1.set(0, -1, 0);
+          _hv2.copy(ch.cur[j]).sub(ch.cur[j - 1]);
+          if (_hv2.lengthSq() > 1e-12) _hv2.normalize(); else _hv2.copy(_hv1);
+        }
+        _hqW.setFromUnitVectors(_hv1, _hv2);
+        b.quaternion.copy(_hqW);
+      }
+    }
+  }
+
+  function setupHairSystem(gltf) {
+    clearHairSystem();
+    if (!model || isThumb) return;
+    var mbHair = null;
+    try {
+      var json = gltf && gltf.parser && gltf.parser.json;
+      if (json && json.nodes) {
+        for (var i = 0; i < json.nodes.length; i++) {
+          var ex = json.nodes[i] && json.nodes[i].extras;
+          if (ex && ex.mbHair) { mbHair = ex.mbHair; break; }
+        }
+      }
+    } catch (e) { mbHair = null; }
+    if (!mbHair || !Array.isArray(mbHair.chains) || !mbHair.chains.length) return;
+    var boneRecs = {};
+    var boneNames = ['head', 'chest', 'hip', 'neck', 'lShldr', 'rShldr', 'lForeArm', 'rForeArm', 'lHand', 'rHand'];
+    for (var bi = 0; bi < boneNames.length; bi++) {
+      var bo = model.getObjectByName(boneNames[bi]);
+      if (bo) boneRecs[boneNames[bi]] = hairBoneRecord(bo);
+    }
+    var headRec = boneRecs.head;
+    if (!headRec) return;
+    var built = buildHairColliders(model, boneRecs);
+    if (!built || !built.cols.length) return;
+    var headRestP = headRec.restP.clone();
+    var headRestQ = headRec.restQ.clone();
+    var chains = [];
+    var sysCount = {};
+    for (var ci = 0; ci < mbHair.chains.length; ci++) {
+      var cd = mbHair.chains[ci];
+      var sysIdx = cd.system | 0;
+      var ord = sysCount[sysIdx] || 0;
+      sysCount[sysIdx] = ord + 1;
+      var rest = [], chBones = [];
+      var joints = cd.joints || [];
+      if (joints.length < 2) continue;
+      var s2 = ('0' + sysIdx).slice(-2) + '_c' + ('0' + (cd.chain !== undefined ? (cd.chain | 0) : ord)).slice(-2) + '_b';
+      for (var k = 0; k < joints.length; k++) {
+        rest.push(new THREE.Vector3(joints[k][0], joints[k][1], joints[k][2]));
+        var bobj = model.getObjectByName('hair' + s2 + k);
+        chBones.push(bobj || null);
+      }
+      var seg = [];
+      var totalLen = 0;
+      for (var k2 = 0; k2 < rest.length - 1; k2++) {
+        _hv1.copy(rest[k2 + 1]).sub(rest[k2]);
+        var slen = _hv1.length();
+        var sdir = new THREE.Vector3();
+        if (slen > 1e-9) sdir.copy(_hv1).multiplyScalar(1 / slen);
+        else { sdir.set(0, -1, 0); slen = 0.05; }
+        seg.push({ dir: sdir, len: slen, tdir: sdir.clone() });
+        totalLen += slen;
+      }
+      if (!seg.length) continue;
+      var rdx = rest[rest.length - 1].x - rest[0].x;
+      var rdy = rest[rest.length - 1].y - rest[0].y;
+      var rdz = rest[rest.length - 1].z - rest[0].z;
+      var chord = Math.sqrt(rdx * rdx + rdy * rdy + rdz * rdz) || 1;
+      var vertical = -rdy / chord;
+      var avgZ = 0;
+      for (var kz = 0; kz < rest.length; kz++) avgZ += rest[kz].z;
+      avgZ /= rest.length;
+      var hang = totalLen >= 0.22 && vertical >= 0.8 && (avgZ - headRestP.z) <= -0.035;
+      chains.push({
+        bones: chBones, rest: rest,
+        cur: rest.map(function (v) { return v.clone(); }),
+        prev: rest.map(function (v) { return v.clone(); }),
+        integ: rest.map(function (v) { return v.clone(); }),
+        colPush: rest.map(function (v) { return v.clone(); }),
+        seg: seg, hang: hang, system: sysIdx, reff: null
+      });
+    }
+    if (!chains.length) return;
+    // Every joint collides with the full fitted body hull; joint 0 is the
+    // pinned root. (Shrinking hulls per joint would pin the whole strand to
+    // the body surface and make any contact bend the entire lock.)
+    for (var c2 = 0; c2 < chains.length; c2++) {
+      var ch = chains[c2];
+      var reff = [];
+      for (var j2 = 0; j2 < ch.rest.length; j2++) {
+        var rr = [];
+        for (var k3 = 0; k3 < built.cols.length; k3++) {
+          var col2 = built.cols[k3];
+          if (j2 === 0) { rr.push(0); continue; }
+          rr.push(col2.kind === 2 ? 1 : col2.r);
+        }
+        reff.push(rr);
+      }
+      ch.reff = reff;
+    }
+    hairSystem = {
+      chains: chains,
+      head: headRec.obj,
+      headRestP: headRestP,
+      headRestQ: headRestQ,
+      invHeadRestQ: headRestQ.clone().invert(),
+      colliders: built.cols,
+      animBones: built.animBones,
+      scale: built.scale,
+      qd: new THREE.Quaternion(),
+      lagQ: new THREE.Quaternion(),
+      lagW: new THREE.Vector3(),
+      lagP: new THREE.Vector3(),
+      lagPW: new THREE.Vector3(),
+      styleQ: new THREE.Quaternion()
+    };
+    if (params.get('debug') === 'hair') window.__MB_HAIR = hairSystem;
+    if ($('hpRow')) $('hpRow').hidden = false;
+    if ($('hpOn')) $('hpOn').checked = hairPhysicsOn;
+    syncHairCfgUi();
+    resetHairToHead();
+  }
+
+  // Refresh head delta, anchor-bone deltas and collider endpoints from the
+  // current pose (bones are flat scene children, so local TRS = world TRS).
+  function updateHairFrame() {
+    var hs = hairSystem;
+    hs.qd.copy(hs.head.quaternion).multiply(_hq2.copy(hs.headRestQ).invert());
+    var i, b;
+    for (i = 0; i < hs.animBones.length; i++) {
+      b = hs.animBones[i];
+      b.dq.copy(b.obj.quaternion).multiply(_hq2.copy(b.restQ).invert());
+      b.invDq.copy(b.dq).invert();
+    }
+    var cols = hs.colliders;
+    for (i = 0; i < cols.length; i++) {
+      var col = cols[i];
+      col.pa.copy(col.ao).applyQuaternion(col.a.dq).add(col.a.obj.position);
+      if (col.b) col.pb.copy(col.bo).applyQuaternion(col.b.dq).add(col.b.obj.position);
+    }
+    for (i = 0; i < hs.chains.length; i++) {
+      var seg = hs.chains[i].seg;
+      for (var s = 0; s < seg.length; s++) seg[s].tdir.copy(seg[s].dir).applyQuaternion(hs.qd);
+    }
+  }
+
+  function resetHairToHead() {
+    var hs = hairSystem;
+    if (!hs) return;
+    updateHairFrame();
+    hs.lagQ.copy(hs.head.quaternion);
+    hs.lagW.set(0, 0, 0);
+    hs.lagP.copy(hs.head.position);
+    hs.lagPW.set(0, 0, 0);
+    hs.styleQ.copy(hs.qd);
+    var qd = hs.qd;
+    var hp = hs.head.position;
+    var physics = hairPhysicsOn;
+    for (var ci = 0; ci < hs.chains.length; ci++) {
+      var ch = hs.chains[ci];
+      var n = ch.rest.length;
+      var j;
+      if (physics && ch.hang) {
+        // Long hair starts hanging: root segments keep the scalp direction,
+        // the rest blends toward straight down so a tilted pose cannot sweep
+        // the whole lock through the body on the first step.
+        _hv2.copy(ch.rest[0]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
+        ch.cur[0].copy(_hv2);
+        _hv5.copy(ch.seg[0].dir).applyQuaternion(qd);
+        for (j = 1; j < n; j++) {
+          if (j > HAIR_ROOT_INIT_SEGS) {
+            _hv1.copy(_hv5);
+            _hv4.set(0, -1, 0);
+            _hv1.lerp(_hv4, HAIR_HANG_INIT_DOWN);
+            if (_hv1.lengthSq() < 1e-12) _hv1.copy(_hv4);
+            _hv1.normalize();
+          } else {
+            _hv1.copy(ch.seg[j - 1].dir).applyQuaternion(qd);
+          }
+          ch.cur[j].copy(ch.cur[j - 1]).addScaledVector(_hv1, ch.seg[j - 1].len);
+          _hv5.copy(_hv1);
+        }
+      } else {
+        for (j = 0; j < n; j++) {
+          _hv2.copy(ch.rest[j]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
+          ch.cur[j].copy(_hv2);
+        }
+      }
+      hairProjectChain(hs, ch);
+      for (j = 0; j < n; j++) ch.prev[j].copy(ch.cur[j]);
+    }
+    writeHairBones();
+  }
+
+  function stepHair(h) {
+    var hs = hairSystem;
+    var qd = hs.qd;
+    var hp = hs.head.position;
+    // Explicit parameters: gravity (x default), air drag (x base), root/mid/
+    // tip stiffness (0..100%), styled-lock swing (x) and collision bounce (%).
+    var s = hairCfg.swing;
+    var grav = 9.8 * hs.scale * hairCfg.gravity;
+    var damp = Math.pow(0.94, (h * 60) * Math.max(0.05, hairCfg.air));
+    var air = HAIR_AIR_DRAG * hairCfg.air;
+    var dt2 = h * h;
+    var pRoot = hairCfg.root * 0.01;
+    var pMid = hairCfg.mid * 0.01;
+    var pTip = hairCfg.tip * 0.01;
+    var stiffBase = HAIR_STIFF_BASE * hs.scale;
+    // Styled locks (bangs / face locks) keep their rest shape and trail the
+    // head through an underdamped angular spring + translation lag, so they
+    // swing noticeably on fast head turns, overshoot a little and settle.
+    var st = Math.min(1, s);
+    var su = Math.max(0, s - 1);
+    var w0 = Math.max(2.4, 16 - 12.8 * st - 0.6 * su);
+    var zeta = Math.max(0.15, 0.90 - 0.48 * st - 0.14 * su);
+    _hq1.copy(hs.head.quaternion).multiply(_hq2.copy(hs.lagQ).invert());
+    if (_hq1.w < 0) { _hq1.set(-_hq1.x, -_hq1.y, -_hq1.z, -_hq1.w); }
+    var eAngle = 2 * Math.acos(Math.min(1, _hq1.w));
+    var eSin = Math.sqrt(Math.max(0, 1 - _hq1.w * _hq1.w));
+    var ex = 0, ey = 0, ez = 0;
+    if (eSin > 1e-6) {
+      var ef = eAngle / eSin;
+      ex = _hq1.x * ef; ey = _hq1.y * ef; ez = _hq1.z * ef;
+    }
+    var kS = w0 * w0, cS = 2 * zeta * w0;
+    hs.lagW.x += (kS * ex - cS * hs.lagW.x) * h;
+    hs.lagW.y += (kS * ey - cS * hs.lagW.y) * h;
+    hs.lagW.z += (kS * ez - cS * hs.lagW.z) * h;
+    var wl = hs.lagW.length();
+    if (wl > 1e-6) hs.lagW.multiplyScalar(1 / (1 + (air * 0.25) * wl * h));
+    var wMag = hs.lagW.length();
+    if (wMag > 1e-9) {
+      _hq1.setFromAxisAngle(_hv1.copy(hs.lagW).multiplyScalar(1 / wMag), wMag * h);
+      hs.lagQ.premultiply(_hq1);
+      hs.lagQ.normalize();
+    }
+    hs.lagPW.x += (kS * (hp.x - hs.lagP.x) - cS * hs.lagPW.x) * h;
+    hs.lagPW.y += (kS * (hp.y - hs.lagP.y) - cS * hs.lagPW.y) * h;
+    hs.lagPW.z += (kS * (hp.z - hs.lagP.z) - cS * hs.lagPW.z) * h;
+    hs.lagP.addScaledVector(hs.lagPW, h);
+    var tGain = Math.min(1.0, Math.max(0.15, 0.25 + 0.75 * s));
+    _hv5.copy(hp).sub(hs.lagP).multiplyScalar(tGain);
+    var tLen = _hv5.length();
+    var tMax = Math.min(0.12, 0.03 + 0.08 * s) * hs.scale;
+    if (tLen > tMax) _hv5.multiplyScalar(tMax / tLen);
+    hs.styleQ.copy(hs.lagQ).multiply(hs.invHeadRestQ);
+    for (var ci = 0; ci < hs.chains.length; ci++) {
+      var ch = hs.chains[ci];
+      var n = ch.rest.length;
+      var jr;
+      if (!ch.hang) {
+        // Root pinned on the scalp. Along the lock the segment orientation
+        // blends from the exact head rotation at the root to the lagged head
+        // rotation at the tip (scaled down by local stiffness), so the lock
+        // bends softly instead of turning as one rigid strip.
+        _hv2.copy(ch.rest[0]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
+        ch.cur[0].copy(_hv2);
+        for (jr = 1; jr < n; jr++) {
+          var ub = jr / (n - 1);
+          var us = n > 2 ? (jr - 1) / (n - 2) : 0;
+          var sp = us <= 0.5
+            ? pRoot + (pMid - pRoot) * (us * 2)
+            : pMid + (pTip - pMid) * ((us - 0.5) * 2);
+          var bend = Math.pow(ub, 1.25) * (1 - 0.9 * sp);
+          _hq1.copy(qd).slerp(hs.styleQ, bend);
+          _hv1.copy(ch.rest[jr]).sub(ch.rest[jr - 1]).applyQuaternion(_hq1);
+          ch.cur[jr].copy(ch.cur[jr - 1]).add(_hv1);
+          if (tLen > 1e-6) ch.cur[jr].addScaledVector(_hv5, -0.35 * bend);
+        }
+        hairProjectChain(hs, ch);
+        for (jr = 0; jr < n; jr++) ch.prev[jr].copy(ch.cur[jr]);
+        continue;
+      }
+      // --- SpringBone-style sequential chain (root -> tip) ----------------
+      // Each joint integrates inertia (linear + quadratic air drag) +
+      // gravity + a directional stiffness pull toward its rest direction, is
+      // pushed out of body colliders, then re-projected to its segment length
+      // from the already-solved parent joint. Solving strictly root -> tip
+      // means a contact at the tip bends only the lower part of the lock and
+      // never pushes the root or the upper hair around.
+      ch.prev[0].copy(ch.cur[0]);
+      _hv2.copy(ch.rest[0]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
+      ch.cur[0].copy(_hv2);
+      var colOn = true;
+      var bounceH = hairCfg.collide * 0.01;
+      var absorb = 1 - bounceH;
+      for (var j = 1; j < n; j++) {
+        _hv1.copy(ch.cur[j]).sub(ch.prev[j]);
+        var spd = _hv1.length();
+        if (spd > 1e-6) _hv1.multiplyScalar(1 / (1 + air * spd * h));
+        _hv1.multiplyScalar(damp);
+        ch.prev[j].copy(ch.cur[j]);
+        var u = n > 2 ? (j - 1) / (n - 2) : 0;
+        var spj = u <= 0.5
+          ? pRoot + (pMid - pRoot) * (u * 2)
+          : pMid + (pTip - pMid) * ((u - 0.5) * 2);
+        _hv3.copy(ch.seg[j - 1].tdir).multiplyScalar(spj * stiffBase);
+        _hv4.set(0, -grav, 0).add(_hv3).multiplyScalar(dt2);
+        _hv1.add(_hv4);
+        _hv1.add(ch.cur[j]);
+        ch.integ[j].copy(_hv1);
+        if (colOn) {
+          hairCollidePoint(_hv1, hs, ch, j);
+          // absorb collision push from velocity (0 = no bounce, 1 = full)
+          _hv5.copy(_hv1).sub(ch.integ[j]).multiplyScalar(absorb);
+          ch.prev[j].add(_hv5);
+        }
+        // segment length constraint from the solved parent joint
+        _hv2.copy(_hv1).sub(ch.cur[j - 1]);
+        var dl = _hv2.length();
+        if (dl > 1e-9) _hv2.multiplyScalar(1 / dl);
+        else _hv2.copy(ch.seg[j - 1].tdir);
+        ch.cur[j].copy(ch.cur[j - 1]).addScaledVector(_hv2, ch.seg[j - 1].len);
+        if (colOn) {
+          // Alternating collision + length projection: a collision push can
+          // pull the joint back inside along the segment, so relax the pair a
+          // few times and finish with the collision (no visible penetration).
+          for (var itc = 0; itc < 2; itc++) {
+            hairCollidePoint(ch.cur[j], hs, ch, j);
+            _hv2.copy(ch.cur[j]).sub(ch.cur[j - 1]);
+            var dlc = _hv2.length();
+            if (dlc > 1e-9) _hv2.multiplyScalar(1 / dlc);
+            else _hv2.copy(ch.seg[j - 1].tdir);
+            ch.cur[j].copy(ch.cur[j - 1]).addScaledVector(_hv2, ch.seg[j - 1].len);
+          }
+          hairCollidePoint(ch.cur[j], hs, ch, j);
+        }
+        // Absorb most of the length-constraint correction from the velocity;
+        // without this the one-sided root -> tip projection pumps energy into
+        // long multi-segment chains and they whip / explode.
+        _hv5.copy(ch.cur[j]).sub(_hv1).multiplyScalar(HAIR_CONSTRAINT_FEEDBACK);
+        ch.prev[j].add(_hv5);
+      }
+    }
+  }
+
+  function updateHairPhysics(dt) {
+    var hs = hairSystem;
+    if (!hs || isThumb) return;
+    if (!hairPhysicsOn) { resetHairToHead(); return; }
+    if (!(dt > 0)) dt = 1 / 60;
+    if (dt > 0.05) dt = 0.05;
+    // Split every display frame into equal sub-steps <= HAIR_STEP so each
+    // rendered frame advances the simulation (no hold/step aliasing on high
+    // refresh displays) while tiny steps stay stable at low FPS.
+    var n = Math.max(1, Math.ceil(dt / HAIR_STEP - 1e-6));
+    if (n > HAIR_MAX_SUBSTEPS) n = HAIR_MAX_SUBSTEPS;
+    var h = dt / n;
+    updateHairFrame();
+    for (var i = 0; i < n; i++) stepHair(h);
+    writeHairBones();
+  }
+
+  (function bindHairCfgUi() {
+    var defs = [
+      ['hpGravity', 'gravity', 0, 3, 1.0],
+      ['hpAir', 'air', 0, 4, 1.0],
+      ['hpCollide', 'collide', 0, 100, 25],
+      ['hpRoot', 'root', 0, 100, 12],
+      ['hpMid', 'mid', 0, 100, 5],
+      ['hpTip', 'tip', 0, 100, 0],
+      ['hpSwing', 'swing', 0, 2, 1.0]
+    ];
+    defs.forEach(function (d) {
+      var el = $(d[0]);
+      if (!el) return;
+      el.addEventListener('input', function () {
+        hairCfg[d[1]] = hairClamp(this.value, d[2], d[3], d[4]);
+        syncHairCfgUi();
+        scheduleSave();
+      });
+    });
+    var moreBtn = $('hpMoreBtn'), more = $('hpMore');
+    if (moreBtn && more) {
+      var open = false;
+      try { open = localStorage.getItem('mb_hair_more_open') === '1'; } catch (e) { /* ignore */ }
+      var applyMore = function () {
+        more.hidden = !open;
+        moreBtn.textContent = open ? '参数 ▴' : '参数 ▾';
+        moreBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      };
+      applyMore();
+      moreBtn.addEventListener('click', function () {
+        open = !open;
+        applyMore();
+        try { localStorage.setItem('mb_hair_more_open', open ? '1' : '0'); } catch (e) { /* ignore */ }
+      });
+    }
+    var rst = $('hpReset');
+    if (rst) {
+      rst.addEventListener('click', function () {
+        hairCfg = { gravity: 0, air: 0, root: 0, mid: 0, tip: 0, swing: 0, collide: 0 };
+        normalizeHairCfg(HAIR_DEFAULTS);
+        syncHairCfgUi();
+        scheduleSave();
+        if (hairPhysicsOn) resetHairToHead();
+      });
+    }
+    if ($('hpOn')) {
+      $('hpOn').addEventListener('change', function () {
+        hairPhysicsOn = !!this.checked;
+        resetHairToHead();
+      });
+    }
+    syncHairCfgUi();
+  })();
+
   function clearAnimations() {
     if (animMixer) animMixer.stopAllAction();
     animMixer = null;
@@ -340,6 +1093,7 @@
     extMotions = null;
     extMotionCache = {};
     extMotionPending = false;
+    clearHairSystem();
     var bar = $('animBar');
     if (bar) bar.hidden = true;
     var chips = $('abChips');
@@ -1221,7 +1975,16 @@
     om.toneMapped = src.toneMapped !== false;
     if (src.specularColor && om.specularColor) om.specularColor.copy(src.specularColor);
     om.visible = false;
-    var mesh = new THREE.Mesh(u.mesh.geometry, om);
+    var mesh;
+    if (u.mesh.isSkinnedMesh && u.mesh.skeleton) {
+      // Skinned source (eyes / irises): the additive reflection shell has to
+      // follow the same skeleton, otherwise it stays at the bind pose while
+      // the head moves and the highlight floats off the face.
+      mesh = new THREE.SkinnedMesh(u.mesh.geometry, om);
+      mesh.bind(u.mesh.skeleton, u.mesh.bindMatrix, u.mesh.bindMode);
+    } else {
+      mesh = new THREE.Mesh(u.mesh.geometry, om);
+    }
     mesh.name = (src.name || '') + '__refl';
     mesh.userData.__mbOverlay = true;
     mesh.raycast = function () {};
@@ -2391,6 +3154,7 @@
       $('mpToggle').textContent = viewerCfg.collapsed ? '+' : '−';
     }
     setupAnimations(gltf);
+    setupHairSystem(gltf);
 
     var box = new THREE.Box3().setFromObject(model);
     var center = box.getCenter(new THREE.Vector3());
@@ -2549,6 +3313,10 @@
       if (!viewerCfg.states || typeof viewerCfg.states !== 'object') viewerCfg.states = {};
       if (Array.isArray(st.states)) viewerCfg.states[modelId] = st.states;
       viewerCfg.collapsed = !!st.collapsed;
+      if (st.hair && typeof st.hair === 'object') {
+        normalizeHairCfg(st.hair);
+        syncHairCfgUi();
+      }
     }).catch(function () { /* fall back to the localStorage copy */ }).then(function () {
       // 每次进入查看页都从「全部」材质开始，与缩略图画面保持一致
       if (viewerCfg.hidden && typeof viewerCfg.hidden === 'object') delete viewerCfg.hidden[modelId];
@@ -2575,6 +3343,7 @@
     lastTickMs = nowMs;
     if (animMixer && animPlaying && veilRevealed) animMixer.update(dt);
     applyKeyboardView(dt);
+    updateHairPhysics(dt);
     controls.update();
     syncOverlayVisibility();
     renderer.render(scene, camera);
