@@ -45,6 +45,60 @@
     z-index: 30; word-break: break-word;
   }
   #err.show { display: block; }
+  /* Loading veil: enlarged blurred thumbnail as backdrop + aligned thumbnail
+     fading out once the real model has rendered its first frame. */
+  #loadVeil {
+    position: fixed; inset: 0; z-index: 20; overflow: hidden;
+    pointer-events: none; background: transparent;
+  }
+  #loadVeil .lv-bg {
+    position: absolute; inset: 0;
+    background: var(--lv-bg, radial-gradient(120% 90% at 50% 12%, #3d4658 0%, #232833 38%, #12151b 72%, #0b0d11 100%));
+    transition: opacity .55s ease .04s;
+  }
+  #loadVeil #loadThumb {
+    position: absolute; left: 50%; top: 50%;
+    height: 100%; width: auto; max-width: none;
+    transform: translate(-50%, -50%) scale(1.045);
+    transform-origin: 50% 50%; opacity: 0;
+    transition: opacity .32s ease, transform .55s cubic-bezier(.2, .7, .2, 1);
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 9%, #000 91%, transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0, #000 9%, #000 91%, transparent 100%);
+  }
+  #loadVeil #loadThumb.in { opacity: .86; }
+  #loadVeil .lv-hint {
+    position: absolute; left: 50%; bottom: 9%;
+    transform: translateX(-50%);
+    display: inline-flex; align-items: center; gap: 9px;
+    padding: 9px 15px 9px 13px; border-radius: 999px;
+    font-size: 13px; letter-spacing: .2px; color: #eef3fc; white-space: nowrap;
+    background: rgba(12, 16, 24, .74); border: 1px solid rgba(150, 175, 215, .28);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .45);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    transition: opacity .2s ease, transform .2s ease;
+  }
+  #loadVeil .lv-spin {
+    width: 15px; height: 15px; border-radius: 50%; flex: 0 0 auto;
+    border: 2px solid rgba(255, 255, 255, .18); border-top-color: #7fb0ff;
+    animation: lvspin .8s linear infinite;
+  }
+  @keyframes lvspin { to { transform: rotate(360deg); } }
+  #loadVeil .lv-bar {
+    display: none; width: 54px; height: 3px; border-radius: 2px; overflow: hidden;
+    background: rgba(255, 255, 255, .16); flex: 0 0 auto;
+  }
+  #loadVeil .lv-bar.on { display: block; }
+  #loadVeil .lv-bar i {
+    display: block; height: 100%; width: 0;
+    background: linear-gradient(90deg, #5b8fe8, #9cc4ff);
+    transition: width .15s linear;
+  }
+  /* 模型或默认背景色直接作为遮罩底色，揭示时与查看页底色一致 */
+  #loadVeil.has-bg .lv-bg { background: var(--lv-bg); }
+  #loadVeil.reveal #loadThumb { opacity: 0 !important; transition: opacity .55s ease; }
+  #loadVeil.reveal .lv-bg { opacity: 0; transition: opacity .6s ease .04s; }
+  #loadVeil.reveal .lv-hint { opacity: 0; transform: translateX(-50%) translateY(4px); transition: opacity .18s ease, transform .18s ease; }
+  body.thumb #loadVeil { display: none !important; }
   #viewToast {
     position: fixed; left: 50%; bottom: 42px; transform: translateX(-50%); z-index: 8;
     padding: 6px 12px; border-radius: 8px; font-size: 12px; color: #e8f0ff;
@@ -297,9 +351,50 @@
   }
   .sb-item .sb-x:hover { color: #ffb3b3; }
 
+  /* ------------------------------------------------------- animation bar -- */
+  #animBar {
+    position: fixed; left: 50%; bottom: 38px; transform: translateX(-50%); z-index: 7;
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap; justify-content: center;
+    max-width: min(72vw, 780px); padding: 5px 8px; border-radius: 10px;
+    background: rgba(15, 19, 27, .78); border: 1px solid rgba(140, 165, 205, .2);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, .35);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    font-size: 12px; color: #dfe6f2;
+  }
+  #animBar[hidden] { display: none; }
+  #animBar .ab-label { color: #93a0b5; font-size: 11px; white-space: nowrap; }
+  #abChips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; justify-content: center; }
+  .ab-item {
+    display: inline-flex; align-items: center; border-radius: 999px; overflow: hidden;
+    border: 1px solid rgba(140, 165, 205, .28); background: rgba(255, 255, 255, .05);
+    transition: background .15s, border-color .15s;
+  }
+  .ab-item:hover { border-color: rgba(120, 160, 240, .55); }
+  .ab-item.active { background: rgba(63, 120, 230, .36); border-color: rgba(110, 160, 250, .8); }
+  .ab-item button {
+    border: 0; background: none; color: #d6dfee; cursor: pointer; font-size: 11.5px;
+    padding: 4px 10px; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .ab-item.active button { color: #fff; }
+  .ab-play {
+    border: 1px solid rgba(140, 165, 205, .3); background: rgba(255, 255, 255, .06);
+    color: #dfe6f2; border-radius: 999px; cursor: pointer; font-size: 11.5px; padding: 4px 10px;
+  }
+  .ab-play:hover { border-color: rgba(120, 160, 240, .55); }
+  #animBar .ab-sep { width: 1px; height: 16px; background: rgba(140, 165, 205, .25); margin: 0 2px; }
+  #abExt {
+    max-width: 240px; background: rgba(20, 26, 36, .9); color: #dfe6f2;
+    border: 1px solid rgba(140, 165, 205, .3); border-radius: 8px;
+    font-size: 11.5px; padding: 3px 6px; outline: none; cursor: pointer;
+  }
+  #abExt:hover:not(:disabled) { border-color: rgba(120, 160, 240, .6); }
+  #abExt:disabled { opacity: .55; cursor: default; }
+  #abExt option, #abExt optgroup { background: #161c27; color: #dfe6f2; }
+
   /* ------------------------------------------------------ thumbnail mode -- */
   body.thumb { background: radial-gradient(115% 85% at 50% 10%, #46506a 0%, #283043 36%, #141821 72%, #0a0c11 100%); }
-  body.thumb #hud, body.thumb #hint, body.thumb #matPanel, body.thumb #stateBar { display: none !important; }
+  body.thumb #hud, body.thumb #hint, body.thumb #matPanel, body.thumb #stateBar,
+  body.thumb #animBar { display: none !important; }
 </style>
 <script src="/libs/three.min.js"></script>
 <script src="/libs/GLTFLoader.js"></script>
@@ -307,6 +402,16 @@
 </head>
 <body>
 <canvas id="c" tabindex="0"></canvas>
+
+<div id="loadVeil" aria-hidden="true">
+  <div class="lv-bg"></div>
+  <img id="loadThumb" alt="">
+  <div class="lv-hint" role="status" aria-live="polite">
+    <span class="lv-spin"></span>
+    <span id="loadText">正在加载模型…</span>
+    <span class="lv-bar" id="loadBarWrap"><i id="loadBar"></i></span>
+  </div>
+</div>
 
 <div id="hud">
   <a id="backBtn" href="/" title="返回模型库（Esc）">← 模型库</a>
@@ -366,6 +471,15 @@
 <div id="stateBar" hidden>
   <span class="sb-label">材质状态</span>
   <div id="sbChips"></div>
+</div>
+
+<div id="animBar" hidden>
+  <span class="ab-label" id="abMainLabel">动作</span>
+  <button id="abPlay" type="button" class="ab-play">暂停</button>
+  <div id="abChips"></div>
+  <span class="ab-sep" id="abSep"></span>
+  <span class="ab-label" id="abExtLabel">动作库</span>
+  <select id="abExt" title="套用其他旧格式 CUA 模型录制的动作"><option value="">加载中…</option></select>
 </div>
 
 <div id="viewToast" hidden></div>

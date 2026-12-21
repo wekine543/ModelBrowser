@@ -17,6 +17,15 @@ public sealed class ViewerStateData
     public bool Collapsed { get; set; }
 }
 
+/// <summary>Outcome of pasting copied visibility states onto another model.</summary>
+public sealed class ViewerStatePasteResult
+{
+    public int Applied { get; set; }
+    public List<string> States { get; set; } = new();
+    public List<string> Skipped { get; set; } = new();
+    public List<string> Missing { get; set; } = new();
+}
+
 /// <summary>
 /// Persists the viewer's UI state in models/&lt;id&gt;/viewer.json. The page
 /// origin changes every run (random loopback port), so browser localStorage
@@ -97,6 +106,97 @@ public sealed class ViewerStateStore
         }
         _log?.Invoke("cleared viewer state " + id);
         return new ViewerStateData();
+    }
+
+    /// <summary>
+    /// Apply copied visibility states (tags from another model's viewer) to the
+    /// materials on this model that share the same material name. States with
+    /// at least one matching material are upserted by state name; states whose
+    /// visible materials all miss on this model are skipped. Existing target
+    /// states not mentioned in the copy are kept.
+    /// </summary>
+    public ViewerStatePasteResult PasteStates(string id, string json, ISet<string> targetNames)
+    {
+        ViewerStateData? incoming;
+        try
+        {
+            incoming = JsonSerializer.Deserialize<ViewerStateData>(json, AtomicFile.JsonRead);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("状态配置 JSON 解析失败：" + ex.Message);
+        }
+        var srcStates = incoming?.States ?? new List<ViewerStateItem>();
+        if (srcStates.Count > MaxStates)
+        {
+            throw new ArgumentException("状态数量过多（上限 " + MaxStates + "）");
+        }
+        var result = new ViewerStatePasteResult();
+        lock (_gate)
+        {
+            var current = Get(id);
+            var merged = new List<ViewerStateItem>(current.States);
+            foreach (var st in srcStates)
+            {
+                if (st == null) continue;
+                var name = (st.Name ?? "").Trim();
+                if (name.Length == 0 || name.Length > 40)
+                {
+                    throw new ArgumentException("状态名称无效");
+                }
+                var vis = new List<string>();
+                foreach (var raw in st.Visible ?? new List<string>())
+                {
+                    var s = (raw ?? "").Trim();
+                    if (s.Length == 0) continue;
+                    if (targetNames.Contains(s))
+                    {
+                        if (!vis.Contains(s)) vis.Add(s);
+                    }
+                    else if (!result.Missing.Contains(s))
+                    {
+                        result.Missing.Add(s);
+                    }
+                }
+                if (vis.Count == 0)
+                {
+                    result.Skipped.Add(name);
+                    continue;
+                }
+                var at = merged.FindIndex(x => x.Name == name);
+                if (at >= 0)
+                {
+                    merged[at] = new ViewerStateItem { Name = name, Visible = vis };
+                }
+                else if (merged.Count >= MaxStates)
+                {
+                    result.Skipped.Add(name);
+                    continue;
+                }
+                else
+                {
+                    merged.Add(new ViewerStateItem { Name = name, Visible = vis });
+                }
+                result.States.Add(name);
+                result.Applied++;
+            }
+            if (result.Applied > 0)
+            {
+                current.States = merged;
+                var path = ModelPath(id);
+                if (merged.Count == 0 && current.Hidden.Count == 0 && !current.Collapsed)
+                {
+                    if (File.Exists(path)) File.Delete(path);
+                }
+                else
+                {
+                    AtomicFile.WriteJson(path, current);
+                }
+                _log?.Invoke("pasted viewer states " + id + " applied=" + result.Applied +
+                             " skipped=" + result.Skipped.Count);
+            }
+        }
+        return result;
     }
 
     public static bool TryNormalize(ViewerStateData? raw, out ViewerStateData? normalized, out string error)

@@ -250,11 +250,15 @@ def read_snapshot(raw):
     snap['rigSource'] = r.s()
     nb = r.i32()
     bones = []
+    bone_parents = []
+    bind_world = []
     for _ in range(nb):
         bones.append(r.s())
-        r.i32()
-        r.floats(16)
+        bone_parents.append(r.i32())
+        bind_world.append(r.floats(16))
     snap['bones'] = bones
+    snap['boneParents'] = bone_parents
+    snap['bindWorld'] = bind_world
     nm = r.i32()
     snap['meshes'] = [read_mesh(r) for _ in range(nm)]
     nmt = r.i32()
@@ -269,9 +273,10 @@ def read_snapshot(raw):
         g['baseNormals'] = read_array3(r)
         g['baseTangents'] = read_array4(r)
         nw = r.i32()
-        r.p += nw * 32
-        if r.p > r.n:
+        if nw < 0 or r.p + nw * 32 > r.n:
             raise ValueError('Weights truncated')
+        g['weightsRaw'] = bytes(r.b[r.p:r.p + nw * 32])
+        r.p += nw * 32
         geos.append(g)
     snap['geometry'] = geos
     nd = r.i32()
@@ -333,6 +338,49 @@ def read_snapshot(raw):
     if r.p != len(raw) - 4:
         print('warning: snapshot tail position %d != %d (hash tail?)' % (r.p, len(raw) - 4))
     return snap
+
+
+def read_motion(path):
+    """读取 PersonToCUAMotion 的 motion_*.p2cm（P2CZ 封装 + P2CBONES1 身体骨骼轨道）。"""
+    data = unpack_packed(open(path, 'rb').read())
+    if len(data) < 12:
+        raise ValueError('Motion file truncated: ' + path)
+    h = 2166136261
+    for byte in data[:-4]:
+        h = ((h ^ byte) * 16777619) & 0xFFFFFFFF
+    if h != struct.unpack_from('<I', data, len(data) - 4)[0]:
+        raise ValueError('Motion checksum mismatch: ' + path)
+    r = Reader(data[:-4])
+    if r.s() != 'P2CMOTIONFILE1':
+        raise ValueError('Unsupported motion wrapper: ' + path)
+    n = r.i32()
+    if n < 0 or r.p + n != r.n:
+        raise ValueError('Motion payload length mismatch: ' + path)
+    payload = bytes(r.b[r.p:r.p + n])
+    m = Reader(payload)
+    if m.s() != 'P2CBONES1':
+        raise ValueError('Unsupported motion format: ' + path)
+    clip = dict(rigId=m.s(), name=m.s())
+    frames = m.i32()
+    scalars = m.i32()
+    if frames < 2 or frames > 18001 or scalars < 10 or scalars > 5120 or scalars % 10:
+        raise ValueError('Motion frame/channel budget invalid: ' + path)
+    clip['times'] = list(m.floats(frames))
+    channels = []
+    for _ in range(scalars):
+        mode = m.u8()
+        if mode == 0:
+            channels.append(list(m.floats(frames)))
+        elif mode == 1:
+            v = m.f32()
+            channels.append([v] * frames)
+        else:
+            raise ValueError('Unsupported motion channel mode: ' + path)
+    if m.p != m.n:
+        raise ValueError('Motion trailing bytes: ' + path)
+    clip['frames'] = frames
+    clip['channels'] = channels
+    return clip
 
 
 # ---------------------------------------------------------------------------
@@ -876,6 +924,7 @@ def export_obj(snap, obj_path, mtl_name, mat_names, mat_uv, mirror, log, on_draw
 def usage():
     print('用法: python p2c_to_obj.py [导出路径] [-o 输出目录 | --out-root 上级目录] [--no-mirror] [--no-tex-flip] [--progress]')
     print('  导出路径: .assetbundle 文件、.assetbundle.p2c 文件夹，或不传（自动找当前目录 Custom/Assets/PersonToCUAMotion 下最新导出）')
+    print('             单文件 .assetbundle（没有配套 .p2c 文件夹）也支持，直接导出 GLB')
     print('  -o, --out-dir DIR   直接输出到指定目录')
     print('  --out-root DIR      输出到 <DIR>/<名称>_obj')
     print('  --no-mirror         不翻转 X 轴（默认翻转以适配 Blender 右手系）')
@@ -909,7 +958,12 @@ def find_p2c(path):
         return cands[-1]
     p = os.path.abspath(path)
     if os.path.isfile(p) and p.lower().endswith('.assetbundle'):
-        p = p + '.p2c'
+        d = p + '.p2c'
+        if os.path.isfile(os.path.join(d, 'snapshot.p2cn')):
+            return d
+        if _is_unityfs_bundle(p):
+            return p
+        raise SystemExit('不是有效的 PersonToCUAMotion 导出: ' + path)
     if os.path.isdir(p) and os.path.isfile(os.path.join(p, 'snapshot.p2cn')):
         return p
     if os.path.isdir(p):
@@ -923,6 +977,15 @@ def find_p2c(path):
                 print('发现 %d 个导出，使用最新的: %s' % (len(cands), cands[-1]))
             return cands[-1]
     raise SystemExit('不是有效的 PersonToCUAMotion 导出: ' + path)
+
+
+def _is_unityfs_bundle(path):
+    """单文件独立包：文件头是 UnityFS 且没有配套的 .p2c 文件夹。"""
+    try:
+        with open(path, 'rb') as f:
+            return f.read(8) == b'UnityFS\x00'
+    except OSError:
+        return False
 
 
 def main(argv):
@@ -1036,6 +1099,15 @@ def main(argv):
     def log(msg):
         print(msg, flush=True)
 
+    if os.path.isfile(p2c) and p2c.lower().endswith('.assetbundle'):
+        # 单文件独立包（无配套 .p2c 文件夹）：直接解析 UnityFS 资源包导出 GLB
+        import assetbundle_to_glb as bundlemod
+        hw_mm = hair_width if hair_width else 0.45
+        return bundlemod.run_cli_bundle(
+            p2c, out_dir, safe_base, progress_on,
+            mirror=mirror, tex_flip=tex_flip, max_tex_size=max_tex,
+            smooth_edges=smooth_edges, hair_width_mm=hw_mm, log=log)
+
     log('读取快照: %s' % os.path.join(p2c, 'snapshot.p2cn'))
     raw = unpack_packed(open(os.path.join(p2c, 'snapshot.p2cn'), 'rb').read())
     snap = read_snapshot(raw)
@@ -1076,6 +1148,9 @@ def main(argv):
         lines.append('GLB: %s (%.1f MB) draws=%d verts=%d tris=%d hair_systems=%d hair_strands=%d hair_verts=%d hair_tris=%d images=%d materials=%d' % (
             glb_name, glb_res['size'] / 1048576.0, gc['draws'], gc['verts'], gc['tris'], gc['hair_systems'],
             gc['hair_strands'], gc['hair_verts'], gc['hair_tris'], glb_res['images'], glb_res['materials']))
+        if gc.get('animations'):
+            lines.append('GLB animations: %d (body-bone motion, skinned joints=%d)' % (
+                gc['animations'], gc.get('joints', 0)))
         for hs in glb_res['hair']:
             lines.append('GLB hair %d: guides=%d spread=%.1fmm strands=%d verts=%d tris=%d' % (
                 hs['index'], hs['guides'], hs['spread'] * 1000.0, hs['sub'], hs['verts'], hs['tris']))
@@ -1201,6 +1276,9 @@ def main(argv):
         lines.append('GLB: %s (%.1f MB) draws=%d verts=%d tris=%d hair_systems=%d hair_strands=%d hair_verts=%d hair_tris=%d images=%d materials=%d' % (
             glb_name, glb_res['size'] / 1048576.0, gc['draws'], gc['verts'], gc['tris'], gc['hair_systems'],
             gc['hair_strands'], gc['hair_verts'], gc['hair_tris'], glb_res['images'], glb_res['materials']))
+        if gc.get('animations'):
+            lines.append('GLB animations: %d (body-bone motion, skinned joints=%d)' % (
+                gc['animations'], gc.get('joints', 0)))
         for hs in glb_res['hair']:
             lines.append('GLB hair %d: guides=%d spread=%.1fmm strands=%d verts=%d tris=%d' % (
                 hs['index'], hs['guides'], hs['spread'] * 1000.0, hs['sub'], hs['verts'], hs['tris']))

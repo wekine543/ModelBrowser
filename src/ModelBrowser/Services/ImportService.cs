@@ -27,6 +27,8 @@ public sealed class ImportJob
     public string Status { get; set; } = "queued"; // queued|converting|importing|duplicate|thumbnail|ready|failed|cancelled
     public string? ModelId { get; set; }
     public string? ModelName { get; set; }
+    public string? MotionId { get; set; }
+    public string? MotionName { get; set; }
     public DuplicateInfo? Duplicate { get; set; }
     public string? Error { get; set; }
     public string? Warning { get; set; }
@@ -53,6 +55,7 @@ public sealed class ImportService : IAsyncDisposable
     private static readonly Regex JobIdRx = new(@"^[0-9a-f]{8}$", RegexOptions.Compiled);
     private readonly string _dataRoot;
     private readonly LibraryStore _library;
+    private readonly MotionStore _motionStore;
     private readonly Func<string> _baseUrl;
     private readonly string _token;
     private readonly Action<string>? _log;
@@ -75,11 +78,12 @@ public sealed class ImportService : IAsyncDisposable
         public string? GlbPath;
     }
 
-    public ImportService(string dataRoot, LibraryStore library, Func<string> baseUrl, string token,
-        Action<string>? log = null)
+    public ImportService(string dataRoot, LibraryStore library, MotionStore motionStore, Func<string> baseUrl,
+        string token, Action<string>? log = null)
     {
         _dataRoot = Path.GetFullPath(dataRoot);
         _library = library;
+        _motionStore = motionStore;
         _baseUrl = baseUrl;
         _token = token;
         _log = log;
@@ -106,6 +110,23 @@ public sealed class ImportService : IAsyncDisposable
 
     private static bool IsActiveStatus(string status) =>
         status is "queued" or "converting" or "importing" or "thumbnail";
+
+    /// <summary>单文件资源包（UnityFS 头）无需配套 .p2c 文件夹即可直接转换。</summary>
+    private static bool IsStandaloneAssetBundle(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var sig = new byte[8];
+            if (fs.Read(sig, 0, 8) != 8) return false;
+            return sig[0] == (byte)'U' && sig[1] == (byte)'n' && sig[2] == (byte)'i' && sig[3] == (byte)'t' &&
+                   sig[4] == (byte)'y' && sig[5] == (byte)'F' && sig[6] == (byte)'S' && sig[7] == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public List<ImportJob> EnqueuePaths(IEnumerable<string>? rawPaths, string? conflict = null)
     {
@@ -183,9 +204,10 @@ public sealed class ImportService : IAsyncDisposable
                         else if (ext == ".assetbundle")
                         {
                             var p2cDir = full + ".p2c";
-                            if (!Directory.Exists(p2cDir) || !File.Exists(Path.Combine(p2cDir, "snapshot.p2cn")))
+                            var hasP2c = Directory.Exists(p2cDir) && File.Exists(Path.Combine(p2cDir, "snapshot.p2cn"));
+                            if (!hasP2c && !IsStandaloneAssetBundle(full))
                             {
-                                MarkFailed(job, "需要完整的导出文件夹（含 " + job.FileName + ".p2c\\snapshot.p2cn）");
+                                MarkFailed(job, "找不到同名的 .p2c 导出文件夹，也不是可直接转换的单文件资源包");
                             }
                             else
                             {
@@ -193,9 +215,15 @@ public sealed class ImportService : IAsyncDisposable
                                 toQueue.Add(job.Id);
                             }
                         }
+                        else if (ext == ".p2cm")
+                        {
+                            job.Kind = "motion";
+                            job.Status = "queued";
+                            toQueue.Add(job.Id);
+                        }
                         else
                         {
-                            MarkFailed(job, "不支持的文件类型：" + (ext.Length > 0 ? ext : "无扩展名") + "（支持 .glb、.assetbundle）");
+                            MarkFailed(job, "不支持的文件类型：" + (ext.Length > 0 ? ext : "无扩展名") + "（支持 .glb、.assetbundle、.p2cm）");
                         }
                     }
                 }
@@ -464,6 +492,12 @@ public sealed class ImportService : IAsyncDisposable
             return;
         }
 
+        if (job.Kind == "motion" || job.SourcePath.EndsWith(".p2cm", StringComparison.OrdinalIgnoreCase))
+        {
+            await ProcessMotionImportAsync(jobId, job, ct);
+            return;
+        }
+
         var isP2c = job.SourcePath.EndsWith(".assetbundle", StringComparison.OrdinalIgnoreCase);
         var sourceType = isP2c ? "p2c" : "glb";
 
@@ -577,6 +611,11 @@ public sealed class ImportService : IAsyncDisposable
             _library.WriteRecord(rec);
             _log?.Invoke("import ok " + jobId + " -> " + id + " " + name + " tris=" + stats.Triangles +
                          (isP2c ? " (p2c)" : ""));
+            if (isP2c)
+            {
+                try { _motionStore.SyncModelMotions(id, name); }
+                catch (Exception mex) { _log?.Invoke("motion sync failed " + id + ": " + mex.Message); }
+            }
             SetThumbPhase(jobId, id, name);
         }
         catch (OperationCanceledException)
@@ -686,12 +725,56 @@ public sealed class ImportService : IAsyncDisposable
             rec.Thumbnail = null;
             _library.WriteRecord(rec);
             _log?.Invoke("replace ok " + jobId + " -> " + modelId + " " + rec.Name);
+            if (string.Equals(rec.SourceType, "p2c", StringComparison.OrdinalIgnoreCase))
+            {
+                try { _motionStore.SyncModelMotions(modelId, rec.Name); }
+                catch (Exception mex) { _log?.Invoke("motion sync failed " + modelId + ": " + mex.Message); }
+            }
             SetThumbPhase(jobId, modelId, rec.Name, replace: true);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             Fail(jobId, "替换模型文件失败：" + ex.Message);
+        }
+    }
+
+    private async Task ProcessMotionImportAsync(string jobId, ImportJob job, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        Update(jobId, j =>
+        {
+            j.Kind = "motion";
+            j.Status = "importing";
+            j.Progress = new JobProgress { Label = "解析动作" };
+            j.Error = null;
+            j.Warning = null;
+        });
+        try
+        {
+            var res = await Task.Run(() => _motionStore.ImportP2cm(job.SourcePath), ct);
+            lock (_gate)
+            {
+                if (!_byId.TryGetValue(jobId, out var e)) return;
+                if (e.Job.Status == "cancelled") return;
+                var now = DateTimeOffset.Now;
+                e.Job.Kind = "motion";
+                e.Job.MotionId = res.Motion.Id;
+                e.Job.MotionName = res.Motion.Name;
+                e.Job.Status = "ready";
+                e.Job.Warning = res.Duplicate ? "动作库中已存在相同动作，未重复导入" : null;
+                e.Job.Error = null;
+                e.Job.Progress = null;
+                e.Job.UpdatedAt = now;
+                e.Job.FinishedAt = now;
+            }
+            _log?.Invoke("motion import ok " + jobId + " -> " + res.Motion.Id + " " + res.Motion.Name +
+                         " frames=" + res.Motion.Frames + (res.Duplicate ? " (duplicate)" : ""));
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            Fail(jobId, "导入动作失败：" + ex.Message);
         }
     }
 
@@ -1021,6 +1104,8 @@ public sealed class ImportService : IAsyncDisposable
         Status = j.Status,
         ModelId = j.ModelId,
         ModelName = j.ModelName,
+        MotionId = j.MotionId,
+        MotionName = j.MotionName,
         Duplicate = j.Duplicate == null ? null : new DuplicateInfo
         {
             ModelId = j.Duplicate.ModelId,

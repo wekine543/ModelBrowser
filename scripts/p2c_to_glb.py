@@ -677,7 +677,7 @@ def plan_material(m, store=None, hair_tint=None):
     no_cull = 'NoCull' in shader
     double_sided = no_cull or ('Cull' not in shader)
     if 'HairOpt' in shader:
-        return dict(alpha_mode='OPAQUE', color=[1.0, 1.0, 1.0, 1.0], double_sided=True,
+        return dict(alpha_mode='OPAQUE', cutoff=0.0, color=[1.0, 1.0, 1.0, 1.0], double_sided=True,
                     roughness=0.52, color_tex=None, normal_tex=None, hair=True,
                     metallic=0.0, specular=None, normal_scale=1.0)
     is_transparent = ('Transparent' in shader) or ('Glass' in shader)
@@ -1404,13 +1404,16 @@ def want_smooth(name):
     return (name or '').strip().lower().split(':')[0] in SMOOTH_MATERIALS
 
 
-def phong_tessellate(pos, nor, uv, inds, alpha=PHONG_ALPHA):
+def phong_tessellate(pos, nor, uv, inds, alpha=PHONG_ALPHA, joints=None, weights=None):
     """Subdivide triangles once and bend edge midpoints along the vertex
     normals (Phong tessellation). Open mesh borders stay linear so adjacent
-    body parts never crack apart."""
+    body parts never crack apart. Optional skin attributes are interpolated
+    onto new midpoint vertices so skinned animation stays intact."""
     out_pos = array.array('f', pos)
     out_nor = array.array('f', nor)
     out_uv = array.array('f', uv) if uv is not None else None
+    out_j = array.array('H', joints) if joints is not None else None
+    out_w = array.array('f', weights) if weights is not None else None
     use = {}
     nt = len(inds) // 3
     for t in range(nt):
@@ -1459,6 +1462,21 @@ def phong_tessellate(pos, nor, uv, inds, alpha=PHONG_ALPHA):
             ua, va = uv[i * 2], uv[i * 2 + 1]
             ub, vb = uv[j * 2], uv[j * 2 + 1]
             out_uv.extend(((ua + ub) * 0.5, (va + vb) * 0.5))
+        if out_j is not None:
+            acc = {}
+            for q, factor in ((i, 0.5), (j, 0.5)):
+                o = q * 4
+                for t in range(4):
+                    wt = weights[o + t]
+                    if wt > 0.0:
+                        bn = joints[o + t]
+                        acc[bn] = acc.get(bn, 0.0) + wt * factor
+            top = sorted(acc.items(), key=lambda kv: -kv[1])[:4]
+            total = sum(v for _, v in top)
+            if total <= 0.0:
+                top, total = [(0, 1.0)], 1.0
+            out_j.extend(tuple(bn for bn, _ in top) + (0,) * (4 - len(top)))
+            out_w.extend(tuple(v / total for _, v in top) + (0.0,) * (4 - len(top)))
         mids[k] = idx
         return idx
 
@@ -1469,7 +1487,327 @@ def phong_tessellate(pos, nor, uv, inds, alpha=PHONG_ALPHA):
         bc = midpoint(b, c)
         ca = midpoint(c, a)
         out_inds.extend((a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca))
-    return out_pos, out_nor, out_uv, out_inds
+    return out_pos, out_nor, out_uv, out_inds, out_j, out_w
+
+
+def compute_tangents(pos, nor, uv, inds):
+    """按 UV 导数累积每顶点切线，输出 glTF VEC4（xyz + 符号 w）。
+
+    有法线贴图时 glTF 必须带 TANGENT，否则渲染器只能用逐三角面的屏幕导数
+    估算切线基，低面数模型上会在每个三角面边界出现明显折面。
+    """
+    nv = len(pos) // 3
+    tan = [0.0] * (nv * 3)
+    bit = [0.0] * (nv * 3)
+    for t in range(0, len(inds) - 2, 3):
+        i0, i1, i2 = inds[t], inds[t + 1], inds[t + 2]
+        u0, v0 = uv[i0 * 2], uv[i0 * 2 + 1]
+        u1, v1 = uv[i1 * 2], uv[i1 * 2 + 1]
+        u2, v2 = uv[i2 * 2], uv[i2 * 2 + 1]
+        du1, dv1 = u1 - u0, v1 - v0
+        du2, dv2 = u2 - u0, v2 - v0
+        det = du1 * dv2 - du2 * dv1
+        if -1e-14 < det < 1e-14:
+            continue
+        r = 1.0 / det
+        a, b, c = i0 * 3, i1 * 3, i2 * 3
+        e1x, e1y, e1z = pos[b] - pos[a], pos[b + 1] - pos[a + 1], pos[b + 2] - pos[a + 2]
+        e2x, e2y, e2z = pos[c] - pos[a], pos[c + 1] - pos[a + 1], pos[c + 2] - pos[a + 2]
+        sx = (e1x * dv2 - e2x * dv1) * r
+        sy = (e1y * dv2 - e2y * dv1) * r
+        sz = (e1z * dv2 - e2z * dv1) * r
+        tx = (e2x * du1 - e1x * du2) * r
+        ty = (e2y * du1 - e1y * du2) * r
+        tz = (e2z * du1 - e1z * du2) * r
+        for i in (i0, i1, i2):
+            o = i * 3
+            tan[o] += sx
+            tan[o + 1] += sy
+            tan[o + 2] += sz
+            bit[o] += tx
+            bit[o + 1] += ty
+            bit[o + 2] += tz
+    out = array.array('f')
+    for i in range(nv):
+        o = i * 3
+        nx, ny, nz = nor[o], nor[o + 1], nor[o + 2]
+        tx, ty, tz = tan[o], tan[o + 1], tan[o + 2]
+        d = nx * tx + ny * ty + nz * tz
+        tx -= nx * d
+        ty -= ny * d
+        tz -= nz * d
+        ln = math.sqrt(tx * tx + ty * ty + tz * tz)
+        if ln > 1e-12:
+            tx /= ln
+            ty /= ln
+            tz /= ln
+        else:
+            # 法线方向任选一个垂直向量
+            ax, ay, az = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
+            tx = ny * az - nz * ay
+            ty = nz * ax - nx * az
+            tz = nx * ay - ny * ax
+            ln = math.sqrt(tx * tx + ty * ty + tz * tz) or 1.0
+            tx /= ln
+            ty /= ln
+            tz /= ln
+        # bitangent = cross(n, t) * w 与 UV 的 dv 方向一致
+        cx = ny * tz - nz * ty
+        cy = nz * tx - nx * tz
+        cz = nx * ty - ny * tx
+        w = 1.0 if (cx * bit[o] + cy * bit[o + 1] + cz * bit[o + 2]) >= 0.0 else -1.0
+        out.extend((tx, ty, tz, w))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Old-format body-bone motion clips (.p2cm) -> glTF skin + animations
+# ---------------------------------------------------------------------------
+# PersonToCUAMotion only records these bones (MotionBonePolicy). Non-recorded
+# bones follow their nearest recorded ancestor, matching the VaM plugin.
+_MOTION_CENTER = frozenset(('hip', 'pelvis', 'abdomen', 'abdomen2', 'chest', 'neck', 'head'))
+_MOTION_LIMB = frozenset((
+    'Collar', 'Shldr', 'ForeArm', 'Hand', 'Thigh', 'Shin', 'Foot', 'Toe',
+    'Thumb1', 'Thumb2', 'Thumb3', 'Index1', 'Index2', 'Index3',
+    'Mid1', 'Mid2', 'Mid3', 'Ring1', 'Ring2', 'Ring3',
+    'Pinky1', 'Pinky2', 'Pinky3', 'Carpal1', 'Carpal2',
+    'BigToe', 'SmallToe1', 'SmallToe2', 'SmallToe3', 'SmallToe4',
+))
+
+
+def motion_bone_recorded(name):
+    return name in _MOTION_CENTER or (len(name) > 1 and name[0] in 'lr' and name[1:] in _MOTION_LIMB)
+
+
+def _q_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz)
+
+
+def _q_norm(q):
+    ln = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if ln < 1e-12:
+        return (0.0, 0.0, 0.0, 1.0)
+    return (q[0] / ln, q[1] / ln, q[2] / ln, q[3] / ln)
+
+
+def _q_rotate(q, v):
+    x, y, z, w = q
+    vx, vy, vz = v
+    tx = 2.0 * (y * vz - z * vy)
+    ty = 2.0 * (z * vx - x * vz)
+    tz = 2.0 * (x * vy - y * vx)
+    return (vx + w * tx + (y * tz - z * ty),
+            vy + w * ty + (z * tx - x * tz),
+            vz + w * tz + (x * ty - y * tx))
+
+
+def _m4_cols(f):
+    return [[f[c * 4 + r] for c in range(4)] for r in range(4)]
+
+
+def _m4_to_cols(m):
+    return [m[r][c] for c in range(4) for r in range(4)]
+
+
+def _m4_mul(a, b):
+    return [[a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j]
+             for j in range(4)] for i in range(4)]
+
+
+def _m4_inv(m):
+    a = [list(m[i]) + [1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
+    for c in range(4):
+        p = max(range(c, 4), key=lambda r: abs(a[r][c]))
+        if abs(a[p][c]) < 1e-15:
+            raise ValueError('Singular matrix')
+        a[c], a[p] = a[p], a[c]
+        d = a[c][c]
+        a[c] = [v / d for v in a[c]]
+        for r in range(4):
+            if r != c and a[r][c] != 0.0:
+                f = a[r][c]
+                a[r] = [v - f * w for v, w in zip(a[r], a[c])]
+    return [row[4:] for row in a]
+
+
+def _m4_from_trs(p, q, s):
+    x, y, z, w = q
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    r00, r01, r02 = 1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)
+    r10, r11, r12 = 2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)
+    r20, r21, r22 = 2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)
+    return [[r00 * s[0], r01 * s[1], r02 * s[2], p[0]],
+            [r10 * s[0], r11 * s[1], r12 * s[2], p[1]],
+            [r20 * s[0], r21 * s[1], r22 * s[2], p[2]],
+            [0.0, 0.0, 0.0, 1.0]]
+
+
+def _q_from_m3(r):
+    tr = r[0][0] + r[1][1] + r[2][2]
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        q = ((r[2][1] - r[1][2]) / s, (r[0][2] - r[2][0]) / s,
+             (r[1][0] - r[0][1]) / s, 0.25 * s)
+    elif r[0][0] > r[1][1] and r[0][0] > r[2][2]:
+        s = math.sqrt(max(0.0, 1.0 + r[0][0] - r[1][1] - r[2][2])) * 2.0
+        q = (0.25 * s, (r[0][1] + r[1][0]) / s,
+             (r[0][2] + r[2][0]) / s, (r[2][1] - r[1][2]) / s)
+    elif r[1][1] > r[2][2]:
+        s = math.sqrt(max(0.0, 1.0 + r[1][1] - r[0][0] - r[2][2])) * 2.0
+        q = ((r[0][1] + r[1][0]) / s, 0.25 * s,
+             (r[1][2] + r[2][1]) / s, (r[0][2] - r[2][0]) / s)
+    else:
+        s = math.sqrt(max(0.0, 1.0 + r[2][2] - r[0][0] - r[1][1])) * 2.0
+        q = ((r[0][2] + r[2][0]) / s, (r[1][2] + r[2][1]) / s,
+             0.25 * s, (r[1][0] - r[0][1]) / s)
+    return _q_norm(q)
+
+
+def _decompose_trs(m):
+    p = (m[0][3], m[1][3], m[2][3])
+    cols = [[m[r][c] for r in range(3)] for c in range(3)]
+    sizes = [math.sqrt(sum(v * v for v in c)) for c in cols]
+    sizes = [s if s > 1e-12 else 1.0 for s in sizes]
+    r = [[cols[c][row] / sizes[c] for c in range(3)] for row in range(3)]
+    return p, _q_from_m3(r), tuple(sizes)
+
+
+def _mirror_m4(m):
+    sg = (-1.0, 1.0, 1.0, 1.0)
+    return [[sg[r] * m[r][c] * sg[c] for c in range(4)] for r in range(4)]
+
+
+def _mirror_trs(p, q, s):
+    return (-p[0], p[1], p[2]), (q[0], -q[1], -q[2], q[3]), s
+
+
+def load_motion_clips(snap, p2c_dir, log):
+    """Load motion_*.p2cm files matching this snapshot's RigId."""
+    if not p2c_dir or not os.path.isdir(p2c_dir):
+        return []
+    try:
+        names = sorted(n for n in os.listdir(p2c_dir)
+                       if n.lower().startswith('motion_') and n.lower().endswith('.p2cm'))
+    except OSError:
+        return []
+    out = []
+    for nm in names:
+        try:
+            clip = base.read_motion(os.path.join(p2c_dir, nm))
+        except Exception as e:
+            log('动作 %s 跳过: %s' % (nm, e))
+            continue
+        if snap.get('rigId') and clip.get('rigId') != snap.get('rigId'):
+            log('动作 %s 跳过: RigId 与模型不匹配' % nm)
+            continue
+        clip['fileName'] = nm
+        out.append(clip)
+    return out
+
+
+def _decode_skin_weights(raw, count):
+    if not raw:
+        return None
+    tuples = list(struct.iter_unpack('<4i4f', raw))
+    if len(tuples) < count:
+        return None
+    return tuples
+
+
+def _build_animations(gb, clips, skin_data, anchor_pos, anchor_rot, mirror, log):
+    nb = skin_data['nb']
+    tracks = skin_data['tracks']
+    recorded = skin_data['recorded']
+    ancestors = skin_data['ancestors']
+    bind_exp = skin_data['bind_exp']
+    wcap_exp = skin_data['wcap_exp']
+    animations = []
+    used_names = set()
+    anchor_pos = tuple(anchor_pos)
+    anchor_rot = _q_norm(tuple(anchor_rot))
+    for clip in clips:
+        frames = clip['frames']
+        times = clip['times']
+        ch = clip['channels']
+        trs = [None] * nb
+        for k, bi in enumerate(tracks):
+            base_i = k * 10
+            p0 = ch[base_i:base_i + 3]
+            q0 = ch[base_i + 3:base_i + 7]
+            s0 = ch[base_i + 7:base_i + 10]
+            ps, qs, ss = [], [], []
+            for f in range(frames):
+                p = (p0[0][f], p0[1][f], p0[2][f])
+                q = (q0[0][f], q0[1][f], q0[2][f], q0[3][f])
+                s = (s0[0][f], s0[1][f], s0[2][f])
+                rp = _q_rotate(anchor_rot, p)
+                pw = (rp[0] + anchor_pos[0], rp[1] + anchor_pos[1], rp[2] + anchor_pos[2])
+                qw = _q_norm(_q_mul(anchor_rot, q))
+                if mirror:
+                    pw, qw, sw = _mirror_trs(pw, qw, s)
+                else:
+                    sw = s
+                ps.append(pw)
+                qs.append(qw)
+                ss.append(sw)
+            trs[bi] = (ps, qs, ss)
+        # Non-recorded bones follow their nearest recorded ancestor in the
+        # VaM plugin (eyes/jaw/tongue ride along with the head).
+        for i in range(nb):
+            if trs[i] is not None:
+                continue
+            a = ancestors[i]
+            if recorded[i] or a < 0 or trs[a] is None:
+                continue
+            aps, aqs, ass = trs[a]
+            ps, qs, ss = [], [], []
+            for f in range(frames):
+                g_a = _m4_from_trs(aps[f], aqs[f], ass[f])
+                deform_a = _m4_mul(g_a, bind_exp[a])
+                g_i = _m4_mul(deform_a, wcap_exp[i])
+                p, q, s = _decompose_trs(g_i)
+                ps.append(p)
+                qs.append(q)
+                ss.append(s)
+            trs[i] = (ps, qs, ss)
+        time_acc = gb.add_accessor(array.array('f', times).tobytes(), 5126, frames, 'SCALAR',
+                                   None, ([min(times)], [max(times)]))
+        samplers = []
+        channels = []
+        for i in range(nb):
+            if trs[i] is None:
+                continue
+            ps, qs, ss = trs[i]
+            op = array.array('f')
+            oq = array.array('f')
+            os_ = array.array('f')
+            for f in range(frames):
+                op.extend(ps[f])
+                oq.extend(qs[f])
+                os_.extend(ss[f])
+            for path, arr, typ in (('translation', op, 3), ('rotation', oq, 4), ('scale', os_, 3)):
+                acc = gb.add_accessor(arr.tobytes(), 5126, frames, 'VEC%d' % typ)
+                si = len(samplers)
+                samplers.append(dict(input=time_acc, output=acc, interpolation='LINEAR'))
+                channels.append(dict(sampler=si, target=dict(node=1 + i, path=path)))
+        if not channels:
+            continue
+        nm = clip.get('name') or clip.get('fileName') or ('motion_%d' % len(animations))
+        base_nm = nm
+        k = 2
+        while nm in used_names:
+            nm = '%s (%d)' % (base_nm, k)
+            k += 1
+        used_names.add(nm)
+        animations.append(dict(name=nm, channels=channels, samplers=samplers))
+    return animations
 
 
 # ---------------------------------------------------------------------------
@@ -1621,10 +1959,12 @@ def _stats_candidates(mats, used_order):
 def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
                hair_density=10, hair_points=48, hair_width_mm=0.45,
                smooth_edges=True, smooth_levels=1, max_tex_size=0,
-               log=None, progress=None):
+               log=None, progress=None, store=None):
     t0 = time.time()
     log = log or (lambda s: None)
-    store = GlbStore(p2c_dir, tex_flip, max_tex_size)
+    custom_store = store is not None
+    if store is None:
+        store = GlbStore(p2c_dir, tex_flip, max_tex_size)
     skin_tex = ()
     gb = GlbBuilder()
     meshes = snap['meshes']
@@ -1632,6 +1972,63 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
     geo_by_mesh = {}
     for g in snap['geometry']:
         geo_by_mesh.setdefault(g['mesh'], g)
+
+    geo_w_cache = {}
+
+    def geo_weight_rows(g):
+        if g is None:
+            return None
+        key = id(g)
+        if key not in geo_w_cache:
+            geo_w_cache[key] = _decode_skin_weights(g.get('weightsRaw'), 0)
+        return geo_w_cache[key]
+
+    # Old-format exports always carry the rig (bind matrices + skin weights), so
+    # export a skinned mesh even without local motion clips: the viewer can then
+    # retarget Timeline motions recorded on another old-format CUA model. Local
+    # motion_*.p2cm files are still embedded as glTF animations.
+    clips = []
+    skin_data = None
+    bones = list(snap.get('bones') or [])
+    parents = snap.get('boneParents')
+    binds_flat = snap.get('bindWorld')
+    if bones and parents is not None and binds_flat and len(binds_flat) == len(bones):
+        clips = load_motion_clips(snap, p2c_dir, log)
+        nb = len(bones)
+        recorded = [motion_bone_recorded(bn) for bn in bones]
+        tracks = [i for i in range(nb) if recorded[i]]
+        ancestors = []
+        for i in range(nb):
+            if recorded[i]:
+                ancestors.append(i)
+            else:
+                p = parents[i] if i < len(parents) else -1
+                ancestors.append(ancestors[p] if 0 <= p < i else -1)
+        valid = []
+        for c in clips:
+            if len(c['channels']) != len(tracks) * 10:
+                log('动作 %s 跳过: 通道数 %d，骨架需要 %d' % (
+                    c['name'], len(c['channels']), len(tracks) * 10))
+                continue
+            valid.append(c)
+        clips = valid
+        bind_m = [_m4_cols(f) for f in binds_flat]
+        bind_exp = [_mirror_m4(m) if mirror else m for m in bind_m]
+        wcap = [_m4_inv(m) for m in bind_m]
+        wcap_exp = [_mirror_m4(m) if mirror else m for m in wcap]
+        rest_trs = [_decompose_trs(wcap_exp[i]) for i in range(nb)]
+        skin_data = dict(
+            nb=nb, tracks=tracks, recorded=recorded, ancestors=ancestors,
+            bind_exp=bind_exp, wcap_exp=wcap_exp, rest_trs=rest_trs,
+            parents=[int(p) for p in parents],
+            head_idx=(bones.index('head') if 'head' in bones else 0))
+        if clips:
+            log('检测到 %d 个动作，导出骨骼蒙皮动画: %s' % (
+                len(clips), ', '.join(c['name'] for c in clips)))
+        else:
+            log('没有本地动作文件，仍导出骨骼蒙皮（可在查看页套用其他旧格式模型的动作）')
+    skinned = skin_data is not None
+    static_used = False
 
     counts = dict(draws=0, verts=0, tris=0, skipped=0, hair_systems=0, hair_strands=0,
                   hair_verts=0, hair_tris=0, textures=0, empty=0)
@@ -1669,6 +2066,9 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         mean = [c / hn for c in ht]
         # particle colours are bright relative to the shaded surface; scale a bit
         hair_tint = [min(1.0, c * 0.8) for c in mean]
+    elif snap.get('hairTint'):
+        # 单文件资源包没有头发粒子，用头发网格的线性顶点色均值代替
+        hair_tint = [min(1.0, max(0.0, float(c))) for c in snap['hairTint']]
 
     # Skin keeps its original texture resolution; the size cap only shrinks
     # everything else (clothes, hair/eyes/makeup, props).
@@ -1676,7 +2076,8 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         keep = set()
         for mi in used_order:
             m = mats[mi]
-            if material_group_hint(m.get('name', ''), m.get('shader', '')) != '皮肤':
+            grp_hint = m.get('group') or material_group_hint(m.get('name', ''), m.get('shader', ''))
+            if grp_hint != '皮肤':
                 continue
             for entry in m.get('textures') or ():
                 ti = entry[1] if len(entry) > 1 else -1
@@ -1715,7 +2116,8 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         if not tasks:
             return
         done = set()
-        workers = worker_count(len(tasks))
+        # 自定义贴图来源（单文件资源包）不落地到 P2C 目录，只能单进程执行
+        workers = 1 if custom_store else worker_count(len(tasks))
         if workers > 1 and not pool_broken:
             try:
                 if pool is None:
@@ -1854,7 +2256,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
                 emitted_jobs.add(jk)
                 tick('GLB 贴图')
         gname = 'm%02d_%s' % (mi, base.safe_name(m['name'], 'mat'))
-        grp = material_group_hint(m.get('name', ''), m.get('shader', ''))
+        grp = m.get('group') or material_group_hint(m.get('name', ''), m.get('shader', ''))
         if grp == '头发':
             defs = HAIR_DEFAULTS
         elif mi == eye_refl_mi:
@@ -1905,6 +2307,37 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
                 order.append(i)
         has_vt = len(mesh['uvs'][0]) >= nv * 4
         has_vn = len(pn) >= nv * 3
+        mcols = mesh.get('cols') or []
+        has_vc = len(mcols) >= nv * 4
+        joints_u = None
+        weights_u = None
+        if skinned:
+            wrows = geo_weight_rows(g) if g is not None else None
+            joints_u = array.array('H')
+            weights_u = array.array('f')
+            if wrows is None or len(wrows) < nv:
+                rb = d.get('rigidBone', -1)
+                if isinstance(rb, int) and 0 <= rb < skin_data['nb']:
+                    jb = rb
+                else:
+                    jb = skin_data['nb']
+                    static_used = True
+                for _ in order:
+                    joints_u.extend((jb, 0, 0, 0))
+                    weights_u.extend((1.0, 0.0, 0.0, 0.0))
+            else:
+                nb_lim = skin_data['nb']
+                for i in order:
+                    j0, j1, j2, j3, w0, w1, w2, w3 = wrows[i]
+                    if (j0 < 0 or j1 < 0 or j2 < 0 or j3 < 0 or
+                            j0 >= nb_lim or j1 >= nb_lim or j2 >= nb_lim or j3 >= nb_lim):
+                        jb = skin_data['nb']
+                        static_used = True
+                        joints_u.extend((jb, 0, 0, 0))
+                        weights_u.extend((1.0, 0.0, 0.0, 0.0))
+                    else:
+                        joints_u.extend((j0, j1, j2, j3))
+                        weights_u.extend((w0, w1, w2, w3))
         # texture transform (only the base-colour slot matters for display)
         su = sv = 1.0
         ou = ov = 0.0
@@ -1937,6 +2370,17 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
                 u = uvs[i * 4] * su + ou
                 v = 1.0 - (uvs[i * 4 + 1] * sv + ov)
                 uv.extend((u, v))
+        if has_vc:
+            vc = bytearray()
+            for i in order:
+                o = i * 4
+                for k in range(3):
+                    v = mcols[o + k]
+                    v = 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+                    # 顶点色（头发等）按 sRGB 存储；glTF COLOR_0 约定为线性值
+                    vc.append(int(_srgb_to_linear(v) * 255.0 + 0.5))
+        else:
+            vc = None
         # indices
         inds = array.array('I')
         if topo == 0:
@@ -1959,10 +2403,15 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
             counts['empty'] += 1
             continue
         # bend coarse triangles along their normals so silhouettes read as curves
-        if smooth_edges and topo == 0 and has_vn and want_smooth(m['name']):
+        smooth_this = want_smooth(m['name']) if m.get('smooth') is None else bool(m.get('smooth'))
+        if smooth_edges and topo == 0 and has_vn and smooth_this:
             for _ in range(max(1, smooth_levels)):
-                pos, nor, uv, inds = phong_tessellate(pos, nor, uv if has_vt else None, inds)
+                pos, nor, uv, inds, joints_u, weights_u = phong_tessellate(
+                    pos, nor, uv if has_vt else None, inds, joints=joints_u, weights=weights_u)
         # accessors
+        tan = None
+        if has_vt and has_vn and 'normalTexture' in gb.materials[gi]:
+            tan = compute_tangents(pos, nor, uv, inds)
         np_ = len(pos) // 3
         mn = [min(pos[0::3]), min(pos[1::3]), min(pos[2::3])]
         mx = [max(pos[0::3]), max(pos[1::3]), max(pos[2::3])]
@@ -1970,8 +2419,15 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         attrs = {'POSITION': ap}
         if has_vn:
             attrs['NORMAL'] = gb.add_accessor(nor.tobytes(), 5126, np_, 'VEC3', 34962)
+        if tan is not None:
+            attrs['TANGENT'] = gb.add_accessor(tan.tobytes(), 5126, np_, 'VEC4', 34962)
         if has_vt:
             attrs['TEXCOORD_0'] = gb.add_accessor(uv.tobytes(), 5126, np_, 'VEC2', 34962)
+        if vc is not None:
+            attrs['COLOR_0'] = gb.add_accessor(bytes(vc), 5121, np_, 'VEC3', 34962, normalized=True)
+        if skinned:
+            attrs['JOINTS_0'] = gb.add_accessor(joints_u.tobytes(), 5123, np_, 'VEC4', 34962)
+            attrs['WEIGHTS_0'] = gb.add_accessor(weights_u.tobytes(), 5126, np_, 'VEC4', 34962)
         ai = gb.add_accessor(inds.tobytes(), 5125, len(inds), 'SCALAR', 34963)
         primitives.append(dict(attributes=attrs, indices=ai, material=gi, mode=4))
         counts['draws'] += 1
@@ -2010,6 +2466,13 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
             attrs['NORMAL'] = gb.add_accessor(nor.tobytes(), 5126, len(nor) // 3, 'VEC3', 34962)
         if colb:
             attrs['COLOR_0'] = gb.add_accessor(colb, 5121, len(colb) // 4, 'VEC4', 34962, normalized=True)
+        if skinned:
+            # Hair particles follow the head bone in the VaM plugin.
+            hj = skin_data['head_idx']
+            hj_bytes = array.array('H', [hj, 0, 0, 0]) * nvert
+            hw_bytes = array.array('f', [1.0, 0.0, 0.0, 0.0]) * nvert
+            attrs['JOINTS_0'] = gb.add_accessor(hj_bytes.tobytes(), 5123, nvert, 'VEC4', 34962)
+            attrs['WEIGHTS_0'] = gb.add_accessor(hw_bytes.tobytes(), 5126, nvert, 'VEC4', 34962)
         ai = gb.add_accessor(inds.tobytes(), 5125, len(inds), 'SCALAR', 34963)
         prim = dict(attributes=attrs, indices=ai, material=gi, mode=4)
         if morphs:
@@ -2036,11 +2499,50 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         raise ValueError('没有可导出的几何体')
 
     counts['textures'] = len(gb.images)
+    nodes = [dict(mesh=0, name=name)]
+    if skinned:
+        # 供查看页把其他旧格式模型的动作重定向到本模型（仅需父子关系）
+        nodes[0]['extras'] = {'mbRig': {'bones': [str(b) for b in bones],
+                                        'parents': [int(p) for p in skin_data['parents']]}}
+    scene_nodes = [0]
+    gltf_skins = None
+    animations = []
+    if skinned:
+        nb = skin_data['nb']
+        animations = _build_animations(
+            gb, clips, skin_data,
+            tuple(snap.get('anchorPos') or (0.0, 0.0, 0.0)),
+            tuple(snap.get('anchorRot') or (0.0, 0.0, 0.0, 1.0)),
+            mirror, log)
+        rest_trs = skin_data['rest_trs']
+        for i in range(nb):
+            p, q, s = rest_trs[i]
+            nodes.append(dict(name=bones[i],
+                              translation=[round(p[0], 7), round(p[1], 7), round(p[2], 7)],
+                              rotation=[round(q[0], 7), round(q[1], 7), round(q[2], 7), round(q[3], 7)],
+                              scale=[round(s[0], 7), round(s[1], 7), round(s[2], 7)]))
+            scene_nodes.append(1 + i)
+        joints = [1 + i for i in range(nb)]
+        ibm_flat = []
+        for i in range(nb):
+            ibm_flat.extend(_m4_to_cols(skin_data['bind_exp'][i]))
+        if static_used:
+            nodes.append(dict(name='__mb_static', translation=[0.0, 0.0, 0.0],
+                              rotation=[0.0, 0.0, 0.0, 1.0], scale=[1.0, 1.0, 1.0]))
+            scene_nodes.append(len(nodes) - 1)
+            joints.append(len(nodes) - 1)
+            ibm_flat.extend((1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                             0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0))
+        ibm_acc = gb.add_accessor(array.array('f', ibm_flat).tobytes(), 5126, len(joints), 'MAT4')
+        gltf_skins = [dict(joints=joints, inverseBindMatrices=ibm_acc)]
+        nodes[0]['skin'] = 0
+        counts['animations'] = len(animations)
+        counts['joints'] = len(joints)
     gltf = dict(
         asset=dict(version='2.0', generator='P2cConverter GLB exporter'),
         scene=0,
-        scenes=[dict(nodes=[0], name=name)],
-        nodes=[dict(mesh=0, name=name)],
+        scenes=[dict(nodes=scene_nodes, name=name)],
+        nodes=nodes,
         meshes=[dict(name=name, primitives=primitives)],
         materials=gb.materials,
         textures=gb.textures,
@@ -2050,6 +2552,10 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         bufferViews=gb.views,
         buffers=[dict(byteLength=0)],
     )
+    if gltf_skins is not None:
+        gltf['skins'] = gltf_skins
+    if animations:
+        gltf['animations'] = animations
     if not gb.textures:
         for k in ('textures', 'images', 'samplers'):
             gltf.pop(k)
@@ -2072,8 +2578,9 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         f.write(binc)
         f.write(bpad)
     tick('GLB 完成')
-    log('GLB written: %.1f MB, %d draws, %d verts, %d tris (+%d hair tris) in %.1fs' % (
+    log('GLB written: %.1f MB, %d draws, %d verts, %d tris (+%d hair tris)%s in %.1fs' % (
         total / 1048576.0, counts['draws'], counts['verts'], counts['tris'], counts['hair_tris'],
+        (' , %d animations' % counts['animations']) if counts.get('animations') else '',
         time.time() - t0))
     return dict(counts=counts, warnings=warnings, notes=store.notes, hair=hair_stats,
                 size=total, materials=len(gb.materials), images=len(gb.images))

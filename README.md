@@ -1,6 +1,6 @@
 # ModelBrowser 模型浏览器
 
-本地离线的 3D 模型库 + 查看器：把 VaM CUA 导出（`.assetbundle` + 同名 `.assetbundle.p2c`）和 `.glb` 收进一个数据文件夹，后台自动转换/入库并生成缩略图，用缩略图网格浏览、查找，点开即可查看并调节光照。
+本地离线的 3D 模型库与动作库 + 查看器：把 VaM CUA 导出（`.assetbundle` + 同名 `.assetbundle.p2c`，或新版单文件 `.assetbundle`）和 `.glb` 收进一个数据文件夹，后台自动转换/入库并生成缩略图，用缩略图网格浏览、查找，点开即可查看并调节光照；Timeline 动作（`.p2cm`）独立收进另一个动作库，可在任意旧格式 CUA 模型上套用。
 
 - 当前进度：**M3 完成 + 0.4.15 材质智能分组/组调/手动分组（头发/皮肤/衣服/五官/其他）**（M4 收尾待做）
 - 方案文档：[`开发设计文档.md`](开发设计文档.md)
@@ -11,14 +11,20 @@
 1. 双击 `publish\ModelBrowser.exe`。数据目录默认在 exe 旁的 `data\`（可在「设置」里改，重启生效）。
 2. 把文件拖进窗口（可一次多个），或点「导入文件…」：
    - **`.glb`**：直接入库并生成缩略图。
-   - **`.assetbundle`**（PersonToCUAMotion 导出）：必须是完整导出——同目录有 `<名称>.assetbundle.p2c\snapshot.p2cn`；只拖 `.assetbundle.p2c` 文件夹也可以，会自动配同名的 `.assetbundle`。后台调用 Python 转换出 GLB 再入库；原始 `.assetbundle/.p2c` 不复制进库。
+   - **`.assetbundle`**（PersonToCUAMotion 导出）：支持两种形态——
+     - 完整导出：同目录有 `<名称>.assetbundle.p2c\snapshot.p2cn`（只拖 `.assetbundle.p2c` 文件夹也可以，会自动配同名的 `.assetbundle`）；
+     - 新版单文件资源包：不带 `.p2c` 文件夹，模型/贴图/材质全在 `.assetbundle` 内（文件头为 `UnityFS`），直接拖入即可。
+     后台调用 Python 转换出 GLB 再入库；原始 `.assetbundle/.p2c` 不复制进库。
+   - **`.p2cm`**（PersonToCUAMotion 录制的动作文件）：只导入动作本身，存入独立的**动作库**（`data\motions\<id>\`，不依赖也不改动任何模型）；可以单独拖入一个 `motion_*.p2cm`，详见下方「动作库」。
 3. 右下角「导入队列」实时显示阶段：`排队中 → 转换 GLB（明细行/百分比进度条） → 写入模型库 → 生成缩略图 → 导入完成`；失败显示错误原因。进行中任务可点「取消」（会立即结束 Python 进程树并清理临时文件），失败/已取消任务可点「重试」。
 4. 再次拖入相同模型会弹窗询问「取消导入 / 替换已有」（保留原 id、名称和专属光照，只换模型并重生成缩略图）。
 5. 卡片悬停可重命名、重新生成缩略图、删除（整个模型文件夹送 Windows 回收站）。
 6. 顶栏「设置」可调：Python 路径（留空自动探测，显示当前生效路径）、头发细分密度（默认 10）、发丝采样点数（默认 48，4～96，越大越顺滑）、发丝宽度 mm（0=自动）、曲面平滑（默认开，减少低模轮廓折线）、镜像 X 轴、贴图上下翻转、无进度超时（默认 300 秒）、最长时限（默认 900 秒）、缩略图浏览器路径、数据目录。设置保存在 `%LOCALAPPDATA%\ModelBrowser\settings.json`（可用环境变量 `MODELBROWSER_SETTINGS` 覆盖路径），保存后对下一次转换/截图立即生效；数据目录修改在下次启动生效。
 7. 缩略图光照与查看页同优先级（模型专属 > 全局默认 > 内置棚拍）：在查看页调好光并保存后，点缩略图上的「重新生成缩略图」即按当前生效光照重画；改全局默认不会自动重画旧缩略图。
-8. 查看页材质面板：右下「保存当前状态」可把当前已勾选的材质保存为一个命名状态（仅显示已勾选材质；同名覆盖，每个模型最多 20 个）；画面正上方「材质状态」栏列出「全部」与已保存状态，点一下快速切换，状态右侧 × 可删除；**已选中的状态再点一下可就地重命名（Enter 确认 / Esc 取消，重名会提示且不修改），按住状态标签左右拖动可调整顺序（拖动时标签变为虚线淡影并跟随鼠标显示浮动虚影）**；状态、隐藏材质与面板折叠状态按模型保存在模型目录 `viewer.json`（重启程序或换浏览器都不丢；浏览器 localStorage 仅作本地缓存）。
+8. 查看页材质面板：右下「保存当前状态」可把当前已勾选的材质保存为一个命名状态（仅显示已勾选材质；同名覆盖，每个模型最多 20 个）；画面正上方「材质状态」栏列出「全部」与已保存状态，点一下快速切换，状态右侧 × 可删除；**已选中的状态再点一下可就地重命名（Enter 确认 / Esc 取消，重名会提示且不修改），按住状态标签左右拖动可调整顺序（拖动时标签变为虚线淡影并跟随鼠标显示浮动虚影）**；已保存状态与面板折叠状态按模型持久保存在模型目录 `viewer.json`（重启程序或换浏览器都不丢；浏览器 localStorage 仅作本地缓存）；每次进入查看页默认回到「全部」显示，与缩略图画面一致，隐藏材质只在本次查看内有效。
 9. 查看页右键单击模型上的材质即可隐藏该材质（自动同步右侧复选框、计数、隐藏配置与状态高亮，底部提示「已隐藏：名称」）；右键拖动仍为平移，不会误隐藏；隐藏后的材质在右侧面板重新勾选或点「全部显示」恢复。
+10. 查看页底部有「动作」栏：有骨骼的旧格式 CUA 模型左侧显示本模型自带的动作标签（GLB 内嵌动画）；右侧「动作库」下拉列出独立动作库（`data\motions`）里的全部动作，选择后可套用到当前模型并循环播放/暂停。
+11. 主界面右上「模型 / 动作」页签分开管理两个库：动作页签展示动作卡片（名称、帧数、时长、来源模型/文件、导入时间），支持搜索、重命名、删除（动作文件夹送 Windows 回收站）；空状态和顶栏「导入文件…」（文件框已含 `.p2cm`）都可导入动作。动作与模型解耦：删除模型不会删除动作；导入带动作的旧格式模型时其内嵌动作会自动同步进动作库（已有库内模型第一次启动新版本也会自动迁移），也可只导入单独的 `.p2cm`。
 
 ## M3 已实现
 
@@ -29,7 +35,7 @@
 | 转换进程管理 | 完成 | `ConverterRunner`：独立临时目录 `data\tmp\job-<id>\`；按设置的空闲超时 / 最长时限杀进程树；取消立即杀进程树；完整日志写 `data\logs\convert-<id>.log`；任何失败/取消/完成后清理临时目录；启动时清理超过 24 小时的 `job-*`/`thumb-*` |
 | 队列操作 | 完成 | `POST /api/import/jobs/<id>/cancel`（排队/重复等待直接取消并清理，转换中杀进程树）、`POST /api/import/jobs/<id>/retry`（失败/已取消重新入队） |
 | 设置 API/页面 | 完成 | `GET/POST /api/settings`：数值范围与路径校验（非法返回 400 中文原因）；返回当前生效/自动探测的 Python 与浏览器路径、数据目录待重启提示；前端模态框支持「恢复默认（仅填表）/取消/保存」与行内错误 |
-| 输入校验 | 完成 | `.assetbundle` 缺少 `.p2c\snapshot.p2cn` 立即失败并提示；`.p2c` 文件夹自动配对同名 `.assetbundle`，找不到则明确报错 |
+| 输入校验 | 完成 | `.assetbundle` 无 `.p2c\snapshot.p2cn` 且不是单文件资源包（UnityFS 头）时立即失败并提示；`.p2c` 文件夹自动配对同名 `.assetbundle`，找不到则明确报错 |
 | 发布 | 完成 | `publish\` 含 `ModelBrowser.exe`、`web\`、`scripts\`（`PYTHONDONTWRITEBYTECODE=1`，运行时不在 scripts 里生成 `__pycache__`） |
 
 ## 0.4.1 轮廓与头发平滑优化
@@ -144,10 +150,11 @@
 
 ### 主界面复制 / 粘贴材质参数（0.4.15+）
 
-- 模型卡片悬停操作区新增两个按钮：**复制材质参数**（把该模型 `materials.json` 里调整过的材质参数复制到剪贴板）和 **粘贴材质参数**（应用到另一个模型上**相同材质 ID** 的材质）。
+- 模型卡片悬停操作区新增两个按钮：**复制材质参数**（把该模型 `materials.json` 里调整过的材质参数 **和查看页保存的材质状态** 一起复制）和 **粘贴材质参数**（应用到另一个模型上**相同材质 ID / 相同材质名**的材质与状态）。
 - 材质 ID 为 GLB 里的材质名（如 `m00_Face-1`、`hair00_HairOpt_Instance`）；目标模型没有对应材质 ID 的项会跳过并在提示中说明，目标模型其他材质的参数保持不变；同 ID 材质整项替换为复制来的参数。
-- 无已复制内容或当前卡片就是复制来源时，粘贴按钮呈禁用状态；鼠标悬停可看到来源模型与项数。粘贴后若需同步卡片缩略图，点「重新生成缩略图」。
-- 接口：`POST /api/models/<id>/materials/paste`。
+- 材质状态（查看页「材质状态」栏保存的标签，即“只显示哪些材质”）也会一并复制：粘贴时按状态名写入目标模型（同名状态原地覆盖，不同名追加，保留目标已有其他状态、隐藏配置和面板折叠状态）；每个状态的可见材质名只保留目标模型上也存在的同名材质，一个都匹配不上的状态整条跳过并提示。只复制材质参数或只复制材质状态都可以。
+- 无已复制内容（既无材质参数也无材质状态）或当前卡片就是复制来源时，粘贴按钮呈禁用状态；鼠标悬停可看到来源模型、项数与状态数。粘贴后若需同步卡片缩略图，点「重新生成缩略图」；材质状态在进入查看页时生效。
+- 接口：`POST /api/models/<id>/materials/paste`（请求体可带 `states: [{name, visible: []}]`，返回额外含 `statesApplied / states / statesSkipped / statesMissing`）。
 
 ### 头发长度接近 0 时的修复（0.4.15+）
 
@@ -180,11 +187,62 @@
   - 模型专属背景色存 `models\<id>\background.json`，默认色存 `settings.json` 的 `viewerBackground`；缩略图按同样优先级应用背景色。
 - 材质编辑器里的「分组」下拉框改为深色底浅色字，下拉选项不再白底浅字看不清。
 
+### 新版单文件资源包支持（0.4.16）
+
+新版导出不再带 `.p2c` 文件夹，模型、贴图、材质全部打进一个 `.assetbundle`（UnityFS 单文件资源包）。现可直接拖入导入并转为 GLB：
+
+- 新增 `scripts\assetbundle_to_glb.py`：读取 UnityFS 资源包 → 解压 SerializedFile（版本 17、类型树 blob 格式）→ 解析 GameObject / Transform 层级、Mesh（16bit 顶点、多 UV 通道、顶点色）、MeshRenderer / MeshFilter、Texture2D（DXT1/DXT5 Crunch 等）与 Material（新版 `P2C/*` 着色器自动映射回原有材质体系），再复用现有 `export_glb` 输出 GLB。
+- 贴图解码依赖 `scripts\vendor\texture2ddecoder\`（MIT，自带 cp313-win_amd64 扩展）；`p2c_to_obj.py`、`p2c_to_glb.py` 同步支持该格式。
+- 新版头发是普通三角网格（顶点色表示发色）：按顶点对还原为发丝带宽度（默认 0.45 mm，可用设置里的「发丝宽度 mm」调整），缺少法线时自动平滑；材质含 `HairOpt` 的网格走同一套头发处理。
+- 新着色器映射：`VaMSubsurfaceOpaque` / `VaMSubsurfaceCTF` / `VaMSubsurfaceTransparent` / `VaMHairScalp` / `VaMHairOptRibbon` → 对应旧版 `Subsurface` / `Hair` 着色器；`_SpecGlossTex` 自动拆出 `_SpecTex` 与虚拟 `_GlossTex`（均值灰度作粗糙度）。
+- 实测 `Preview_Komi_standalone.assetbundle`（21.3 MB，2018.1.9f2）：48 个网格、38 个材质、29 张贴图，GLB 51.2 MB（783,962 顶点 / 796,106 三角面），转换约 8～9 秒；脸、眼镜、灰发、上衣、裤子、凉鞋外观正常。
+
+#### 单文件精度 / 视觉对齐旧版（0.4.16+）
+
+对比 `Preview_June_standalone` 与旧版 `Preview_June` 发现单文件转换有明显三角面，原因与修复：
+
+| 问题 | 原因 | 修复 |
+|---|---|---|
+| 皮肤、衣服到处是三角折面 | 有法线贴图但没有 `TANGENT`，渲染器只能用逐三角面的屏幕导数估算切线基，相邻三角面法线贴图光照不连续 | `p2c_to_glb.py` 新增 `compute_tangents`：按 UV 导数累积并正交化每顶点切线，带法线贴图的材质导出 glTF `TANGENT`（新旧格式都生效） |
+| 轮廓比旧版粗糙 | 单文件包材质名被重命名为 `M_xxx`，旧版按材质名（`face-1`/`legs-1`/`fabric`…）触发的 Phong 曲面细分全部跳过 | 单文件材质标记 `smooth=True`（头发除外），沿用同一套 Phong 细分；旧格式仍按原材质名判断 |
+| 头发发白、偏灰 | 头发网格顶点色按 sRGB 存储，直接写入 glTF `COLOR_0`（约定线性）显得很亮 | 导出 `COLOR_0` 时 sRGB→线性；头皮 `hairTint` 同样取线性均值 |
+| 皮肤被贴图上限缩小、分组全进「其他」 | 材质名丢失后分组推断失效 | 单文件材质带 BodyAtlas 贴图标记为「皮肤」（保留原始分辨率），头发相关标记为「头发」 |
+
+实测 `Preview_June_standalone`（2048 贴图上限）：旧版 43 draw / 110,686 顶点 / 204,034+1,119,070 三角 / 110.8 MB；修复后单文件 60 draw / 2,347,866 顶点 / 359,272+2,091,302 三角 / 129.0 MB；脸部特写与旧版观感接近（肤色平滑、棕色长发）。旧版 `Preview_June` 回归：43 draw / 110,686 顶点 / 1,323,104 三角 / 112.4 MB（仅新增切线，画面不变）。
+
+#### 查看页加载过渡（0.4.16+）
+
+进入查看页后不再干等 2 秒左右：先显示对齐的半透明缩略图遮罩（居中主体 + 两侧羽化，底色为纯色/渐变，不再使用放大虚化的缩略图背景），底部是加载进度提示（「正在加载模型… 42%」进度条 →「正在准备画面…」）。
+
+- 模型与模型自带背景色：加载遮罩的背景优先使用模型/全局默认背景色（`background.json` → 设置默认 → 内置渐变），没有自定义色时才用模糊缩略图背景；模型渲染出来后的淡出全程保持该背景色，不会闪回默认深色背景。
+- 对齐交叉淡出：模型下载解析并渲染出第一帧后，按缩略图与当前窗口的相机取景距离比例对齐缩略图，与真实模型重合；随后缩略图约 0.55 秒淡出并移除，视角操作在揭示前暂时禁用，避免提前拖动导致错位。
+- 揭示瞬间只让对齐缩略图淡出，背景层底色与查看页一致，不会出现放大虚化的人物背影或虚化大图闪现。
+- 无缩略图或加载失败时回退为纯背景 + 提示/错误框；缩略图生成模式（`?thumb=1`）不显示遮罩。
+- 实现：`web/viewer.html`（`#loadVeil` 结构与样式）、`web/js/viewer.js`（进度回调、`veilAlignScale` 对齐、`revealVeil`、`applyVeilBackground` 跟随背景色）。
+- 每次进入查看页固定从「全部」材质状态开始（忽略上次保存的隐藏材质并清空该模型的隐藏配置），确保揭示后的画面与缩略图一致；已保存的状态标签和面板折叠状态仍照常读取。
+
+#### 独立动作库与旧格式 CUA 动作（0.4.16+）
+
+旧格式导出（带 `.p2c` 文件夹）里的 `motion_*.p2cm` 动作仍可连同蒙皮一起转进 GLB 播放；同时**动作库与模型库完全分开管理**：动作单独保存在 `data\motions\<id>\`（`motion.json` 元数据 + `motion.bin` 归一化数据），不再依赖源模型 GLB；只导入一个 `.p2cm` 文件也能进动作库并套用到任意有骨骼的旧格式 CUA 模型（单文件资源包不参与动作）。
+
+- **带动作导出**：`p2c_to_glb.py` 读取 `snapshot` 的 80 根骨骼、绑定矩阵与权重；`motion_*.p2cm`（Timeline 录制的 67 根身体骨骼世界变换）生成 glTF `skins` + `animations`，非录制骨骼（眼睛/下颌/舌头）跟随最近录制祖先（如 `head`）。
+- **无动作也导出蒙皮**：所有旧格式 CUA 即使没有本地 `motion_*.p2cm`，也会导出骨骼蒙皮和 `nodes[0].extras.mbRig = {bones, parents}`，供动作库重定向；GLB 会比静态版多 `JOINTS_0/WEIGHTS_0`（约 +20 字节/顶点）。
+- **独立动作库**：`Services\MotionStore.cs` 解析 `.p2cm`（`P2CZ` LZ4 分块 + FNV 校验 + `P2CBONES1`，按 67 根身体骨骼通道顺序取每帧世界旋转与 hip 位移，`restHip` 取首帧 hip 位置）并写入 `data\motions`；导入相同文件按 SHA-256 去重。解析时把 VaM 原始世界坐标转换成与 GLB 导出一致的镜像空间（hip x 取反、四元数 y/z 取反，对应 `--mirror-x` 默认开启），与模型一起转换出的内嵌动作姿态一致（仅差源模型锚点旋转约 1～2°，根节点基准取目标模型静止髋位置）；旧版本导入过的独立 `.p2cm` 动作在首次启动时自动原地镜像修正一次（记录 `mirrored=true`）。已有库内旧格式模型 GLB 里的动画在首次启动时自动提取迁移（记录模型 GLB 指纹避免重复扫描），新导入/替换带动作旧模型也会自动同步；之后删除/替换模型不影响已入库动作。查看页动作库下拉不再读取模型 GLB。
+- **接口**：`GET /api/motions`（列表：id/名称/帧数/时长/来源模型/来源文件/来源类型）、`GET /api/motions/<id>/data`（67 根骨骼世界旋转与 hip 位移）、`POST /api/motions/<id>/rename`（`{name}`）、`DELETE /api/motions/<id>`（整个动作文件夹送 Windows 回收站）；`POST /api/import/paths` 接受 `.p2cm` 文件（队列任务 `kind=motion`，完成后带 `motionId/motionName`，重复文件给出「已存在」提示）。
+- **主界面动作库页签**：右上「模型 / 动作」切换；动作卡片展示名称、帧数、时长、来源模型/文件、导入日期，悬停可重命名、删除；搜索按名称/来源过滤；「导入动作…」空状态按钮与顶栏「导入文件…」共用桌面文件选择框（过滤器新增 `.p2cm`），拖放提示也已加入 `.p2cm`。
+- **查看页重定向**：底部「动作库」下拉按来源模型分组列出动作库全部动作（自动排除由当前模型提取的动作，避免与自带动作重复）；选择后用源动作的**世界骨骼旋转** + 目标模型的骨骼局部偏移重建 FK（hip 位移按目标/源 hip 高度比缩放，独立 `.p2cm` 的源 hip 取首帧位置），非录制骨骼按目标绑定矩阵跟随；不同绑定姿势/身材比例也能套用。加载过的动作会作为「来源模型 · 动作名」标签加入「动作」栏，可和自带动作互相切换、暂停/播放。
+- **兼容性**：需要模型是 80 根标准 VaM 人体骨骼（旧格式 CUA）；只驱动身体骨骼（手指/脚趾有数据，表情/眼球、软组织、衣服与头发物理不驱动，头发随 `head` 移动）。
+- **旧模型需重新导入**：本版本之前导入的库内模型 GLB 没有骨骼蒙皮/`mbRig`（动作库下拉会提示「需重新导入此模型」），把原始旧格式导出（`.assetbundle` + `.p2c`）重新拖入替换即可；作为动作来源的旧模型（如 Girl）无需重新导入，现有 GLB 里的动画即可被读取。
+- **实测**（Girl → 旧格式 Preview_June）：2 个动作（61 帧 / 541 帧）成功套用，姿态与 Girl 原动作一致（手叉腰、手臂下垂等），无报错；截图 `H:\vam1.22.1.0\_retarget\ui_motion0.png` / `ui_motion1.png`。
+
 ## 运行与调试
 
 ```
 publish\ModelBrowser.exe                        # 正常启动（数据目录 = exe 旁 data\，或设置中的 dataDir）
 publish\ModelBrowser.exe --data=D:\some\dir     # 指定其他数据目录（优先于设置）
+.\publish.cmd                                   # 一键发布：编译 exe + 同步 web\ 与 scripts\ 到 publish\（data\ 不动，自动重启实例）
+.\publish.cmd -FrontendOnly                     # 只同步前端 web\ 与 scripts\（改页面/脚本时用，约 1 秒）
+.\publish.ps1 -NoRestart                        # 完整发布但不自动重启
 python tests\api_selftest.py                    # M1 回归：库/查看页/光照（隔离临时目录）
 python tests\m2_selftest.py                     # M2：GLB 导入/统计/缩略图/重复/删除（隔离临时目录）
 python tests\m2_ui_selftest.py                  # M2 界面：CDP 驱动主页面（队列、卡片、弹窗全链路）
@@ -193,6 +251,7 @@ python tests\m3_ui_selftest.py                  # M3 界面：设置模态框 + 
 python tests\seed_sample.py                     # 重建 publish\data 的演示模型 Preview_June
 ```
 
+- 发布脚本：双击仓库根目录 `publish.cmd` 即可一键更新 `publish\`：先 `dotnet publish` 到临时目录（不产生半成品），仅关闭正在运行的 `publish\ModelBrowser.exe`，再把 exe、`web\`、`scripts\` 镜像到 `publish\`（清理过期文件），`publish\data\` 用户数据永不改动，完成后按原命令行参数重启被关闭的实例；支持 `-FrontendOnly` 快速同步前端/脚本、`-NoRestart` 只更新不重启。`publish.ps1` 需 UTF-8 BOM（Windows PowerShell 5.1 才能正确读中文）。
 - `tests\m3_selftest.py` / `m3_ui_selftest.py` 默认使用 `C:\Users\wekine\Desktop\Preview_June\Preview_June.assetbundle`（可用 `--export PATH` 指定其他 PersonToCUAMotion 导出）。
 - 各测试通过 `MODELBROWSER_SETTINGS` 指向临时设置文件，不改动 `%LOCALAPPDATA%` 里的真实设置。
 - 查看页路由：`/view/<id>`；缩略图模式：`/view/<id>?thumb=1`（固定 720×900 与内置默认光照）。
@@ -254,7 +313,9 @@ src\ModelBrowser\
   Services\LibraryStore.cs      扫描 data\models、模型摘要、重命名
   Services\LightingStore.cs     光照配置读写、校验、优先级解析
   Services\GlbInspector.cs      GLB JSON 块统计
-  Services\ImportService.cs     GLB/assetbundle 导入队列、转换调度、取消/重试、判重、缩略图队列
+  Services\ImportService.cs     GLB/assetbundle/.p2cm 导入队列、转换调度、取消/重试、判重、缩略图队列
+  Services\MotionStore.cs       独立动作库（data\motions）：P2CZ/P2CBONES1 解析、迁移模型内嵌动作、改名/删除/读取负载
+  Services\GlbMotionStore.cs    旧格式 GLB 内嵌动画读取（供动作库迁移/同步）
   Services\ConverterRunner.cs   调用 Python 转换、解析 PROGRESS/OUTPUT_DIR、超时与进程树清理
   Services\PythonLocator.cs     Python 3 定位与可用性检测
   Services\ThumbnailService.cs  headless 截图（独立临时目录、取消/超时、重试）

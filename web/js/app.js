@@ -13,7 +13,7 @@
   }
 
   var UI_KEY = 'mb_lib_ui_v1';
-  var ui = { q: '', sort: 'imported', source: 'all' };
+  var ui = { q: '', sort: 'imported', source: 'all', tab: 'models' };
   var pendingScroll = 0;
   try {
     var saved = JSON.parse(sessionStorage.getItem(UI_KEY) || 'null');
@@ -21,11 +21,13 @@
       ui.q = typeof saved.q === 'string' ? saved.q : '';
       ui.sort = saved.sort === 'name' || saved.sort === 'size' ? saved.sort : 'imported';
       ui.source = saved.source === 'glb' || saved.source === 'p2c' ? saved.source : 'all';
+      ui.tab = saved.tab === 'motions' ? 'motions' : 'models';
       pendingScroll = typeof saved.scroll === 'number' ? saved.scroll : 0;
     }
   } catch (e) { /* storage blocked */ }
 
   var models = [];
+  var motions = [];
   var counts = { all: 0, glb: 0, p2c: 0 };
   var jobs = [];
   var jobsTimer = 0;
@@ -98,6 +100,7 @@
         q: ui.q,
         sort: ui.sort,
         source: ui.source,
+        tab: ui.tab,
         scroll: withScroll ? (window.scrollY || 0) : 0
       }));
     } catch (e) { /* ignore */ }
@@ -107,6 +110,7 @@
 
   function syncToolbar() {
     $('search').value = ui.q;
+    $('search').placeholder = ui.tab === 'motions' ? '搜索动作名、来源模型或文件…' : '搜索模型名或源文件名…';
     $('sort').value = ui.sort;
     var btns = $('sourceFilter').querySelectorAll('button');
     for (var i = 0; i < btns.length; i++) {
@@ -329,7 +333,33 @@
   function readMatClip() {
     try {
       var c = JSON.parse(localStorage.getItem(MAT_CLIP_KEY) || 'null');
-      if (c && c.overrides && typeof c.overrides === 'object' && Object.keys(c.overrides).length) return c;
+      if (!c || typeof c !== 'object') return null;
+      var ov = (c.overrides && typeof c.overrides === 'object') ? c.overrides : {};
+      var states = [];
+      if (Array.isArray(c.states)) {
+        for (var i = 0; i < c.states.length; i++) {
+          var st = c.states[i];
+          if (!st || typeof st.name !== 'string' || !st.name.trim()) continue;
+          var vis = [];
+          if (Array.isArray(st.visible)) {
+            for (var j = 0; j < st.visible.length; j++) {
+              if (typeof st.visible[j] === 'string' && st.visible[j].trim()) vis.push(st.visible[j]);
+            }
+          }
+          if (!vis.length) continue;
+          states.push({ name: st.name.trim(), visible: vis });
+        }
+      }
+      if (!Object.keys(ov).length && !states.length) return null;
+      return {
+        sourceId: c.sourceId,
+        sourceName: c.sourceName,
+        overrides: ov,
+        states: states,
+        count: Object.keys(ov).length,
+        stateCount: states.length,
+        ts: c.ts
+      };
     } catch (e) { /* ignore */ }
     return null;
   }
@@ -342,15 +372,43 @@
   }
 
   function copyMaterialParams(m) {
-    api('/api/models/' + encodeURIComponent(m.id) + '/materials').then(function (cfg) {
-      var ov = (cfg && cfg.overrides) || {};
+    var id = encodeURIComponent(m.id);
+    Promise.all([
+      api('/api/models/' + id + '/materials'),
+      api('/api/models/' + id + '/viewer-state').catch(function () { return {}; })
+    ]).then(function (arr) {
+      var cfg = arr[0] || {}, stCfg = arr[1] || {};
+      var ov = (cfg.overrides && typeof cfg.overrides === 'object') ? cfg.overrides : {};
       var n = Object.keys(ov).length;
-      if (!n) {
-        toast('「' + (m.name || m.id) + '」没有调整过的材质参数可复制');
+      var states = [];
+      if (Array.isArray(stCfg.states)) {
+        for (var i = 0; i < stCfg.states.length; i++) {
+          var st = stCfg.states[i];
+          if (!st || typeof st.name !== 'string' || !st.name.trim()) continue;
+          var vis = [];
+          if (Array.isArray(st.visible)) {
+            for (var j = 0; j < st.visible.length; j++) {
+              if (typeof st.visible[j] === 'string' && st.visible[j].trim()) vis.push(st.visible[j]);
+            }
+          }
+          if (!vis.length) continue;
+          states.push({ name: st.name.trim(), visible: vis });
+        }
+      }
+      var sn = states.length;
+      if (!n && !sn) {
+        toast('「' + (m.name || m.id) + '」没有调整过的材质参数或材质状态可复制');
         return;
       }
-      writeMatClip({ sourceId: m.id, sourceName: m.name || m.id, count: n, overrides: ov, ts: Date.now() });
-      toast('已复制「' + (m.name || m.id) + '」的 ' + n + ' 项材质参数，到另一个模型上点“粘贴”');
+      writeMatClip({
+        sourceId: m.id, sourceName: m.name || m.id,
+        overrides: ov, states: states,
+        count: n, stateCount: sn, ts: Date.now()
+      });
+      var parts = [];
+      if (n) parts.push(n + ' 项材质参数');
+      if (sn) parts.push(sn + ' 个材质状态');
+      toast('已复制「' + (m.name || m.id) + '」的 ' + parts.join('和 ') + '，到另一个模型上点“粘贴”');
       render();
     }).catch(function (e) {
       toast('复制材质参数失败：' + e.message);
@@ -364,17 +422,31 @@
     api('/api/models/' + encodeURIComponent(m.id) + '/materials/paste', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ version: 1, overrides: clip.overrides })
+      body: JSON.stringify({ version: 1, overrides: clip.overrides, states: clip.states || [] })
     }).then(function (res) {
-      var applied = (res && res.applied) || 0;
-      var unmatched = (res && res.unmatched) ? res.unmatched.length : 0;
+      res = res || {};
+      var applied = res.applied || 0;
+      var unmatched = Array.isArray(res.unmatched) ? res.unmatched.length : 0;
+      var statesApplied = res.statesApplied || 0;
+      var statesSkipped = Array.isArray(res.statesSkipped) ? res.statesSkipped : [];
       var name = m.name || m.id;
+      var msgs = [];
       if (applied > 0) {
-        toast('已粘贴 ' + applied + ' 项材质参数到「' + name + '」' +
-          (unmatched ? '，' + unmatched + ' 项因没有相同材质 ID 已跳过' : ''));
-      } else {
-        toast('「' + name + '」没有相同材质 ID，未粘贴任何参数');
+        msgs.push('已粘贴 ' + applied + ' 项材质参数' +
+          (unmatched ? '（' + unmatched + ' 项因没有相同材质 ID 已跳过）' : ''));
+      } else if (clip.count > 0) {
+        msgs.push('没有相同材质 ID，未粘贴材质参数' + (unmatched ? '（' + unmatched + ' 项已跳过）' : ''));
       }
+      if (clip.stateCount > 0) {
+        if (statesApplied > 0) {
+          msgs.push('已套用 ' + statesApplied + ' 个材质状态' +
+            (statesSkipped.length ? '（' + statesSkipped.length + ' 个因目标模型没有相同名称材质已跳过）' : ''));
+        } else {
+          msgs.push(statesSkipped.length + ' 个材质状态因目标模型没有相同名称材质，未套用');
+        }
+      }
+      if (!msgs.length) msgs.push('没有可粘贴的内容');
+      toast(msgs.join('，') + ' → 「' + name + '」');
     }).catch(function (e) {
       toast('粘贴材质参数失败：' + e.message);
     });
@@ -456,6 +528,7 @@
     modelsReloadTimer = setTimeout(function () {
       modelsReloadTimer = 0;
       loadModels(false);
+      loadMotions(false);
     }, 220);
   }
 
@@ -467,7 +540,9 @@
     });
     var reload = false;
     jobs.forEach(function (j) {
-      if (j.modelId && prev[j.id] !== jobKey(j) && (j.status === 'thumbnail' || j.status === 'ready')) reload = true;
+      if (prev[j.id] === jobKey(j)) return;
+      if (j.modelId && (j.status === 'thumbnail' || j.status === 'ready')) reload = true;
+      else if (j.kind === 'motion' && j.status === 'ready') reload = true;
     });
     renderQueue();
     if (reload) scheduleModelsReload();
@@ -505,10 +580,13 @@
     switch (j.status) {
       case 'queued': return '排队中';
       case 'converting': return '转换 GLB';
-      case 'importing': return '写入模型库';
+      case 'importing': return j.kind === 'motion' ? '写入动作库' : '写入模型库';
       case 'duplicate': return '等待确认';
       case 'thumbnail': return '生成缩略图';
-      case 'ready': return j.kind === 'thumbnail' ? '缩略图已更新' : '导入完成';
+      case 'ready':
+        if (j.kind === 'thumbnail') return '缩略图已更新';
+        if (j.kind === 'motion') return j.warning ? '动作已存在' : '动作已入库';
+        return '导入完成';
       case 'failed': return '失败';
       case 'cancelled': return '已取消';
       default: return j.status || '';
@@ -593,6 +671,11 @@
         var mSpan = document.createElement('span');
         mSpan.textContent = j.modelName;
         meta.appendChild(mSpan);
+      }
+      if (j.motionName && j.kind === 'motion') {
+        var moSpan = document.createElement('span');
+        moSpan.textContent = j.motionName;
+        meta.appendChild(moSpan);
       }
       if (j.warning) {
         var w = document.createElement('span');
@@ -827,9 +910,14 @@
     }
     var clip = readMatClip();
     actions.appendChild(makeAction('rename', '重命名'));
-    actions.appendChild(makeAction('copy', '复制材质参数'));
+    actions.appendChild(makeAction('copy', '复制材质参数和材质状态'));
+    var clipDesc = [];
+    if (clip) {
+      if (clip.count) clipDesc.push(clip.count + ' 项材质参数');
+      if (clip.stateCount) clipDesc.push(clip.stateCount + ' 个材质状态');
+    }
     var pasteBtn = makeAction('paste', clip
-      ? (clip.sourceId === m.id ? '请粘贴到其他模型' : '粘贴「' + clip.sourceName + '」的材质参数（' + clip.count + ' 项）')
+      ? (clip.sourceId === m.id ? '请粘贴到其他模型' : '粘贴「' + clip.sourceName + '」：' + (clipDesc.join(' + ') || '配置'))
       : '粘贴材质参数（尚无已复制的内容）');
     if (!clip || clip.sourceId === m.id) pasteBtn.disabled = true;
     actions.appendChild(pasteBtn);
@@ -879,7 +967,237 @@
     return card;
   }
 
-  function render() {
+  // -------------------------------------------------------- motion library --
+
+  function fmtMotionTime(sec) {
+    if (typeof sec !== 'number' || !isFinite(sec) || sec <= 0) return '0 秒';
+    if (sec < 60) return sec.toFixed(1) + ' 秒';
+    var m = Math.floor(sec / 60);
+    var s = sec - m * 60;
+    return m + ' 分 ' + (s < 10 ? '0' : '') + s.toFixed(1) + ' 秒';
+  }
+
+  function filteredMotions() {
+    var q = ui.q.trim().toLowerCase();
+    var list = motions.filter(function (m) {
+      if (!q) return true;
+      var hay = ((m.name || '') + '\n' + (m.sourceModelName || '') + '\n' + (m.sourceFile || '') + '\n' + (m.rigId || '')).toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+    list.sort(function (a, b) {
+      if (ui.sort === 'name') return String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN');
+      return new Date(b.importedAt || 0).getTime() - new Date(a.importedAt || 0).getTime();
+    });
+    return list;
+  }
+
+  function syncTabs() {
+    var isMotion = ui.tab === 'motions';
+    var tabs = $('libTabs').querySelectorAll('button[data-tab]');
+    for (var i = 0; i < tabs.length; i++) {
+      var on = tabs[i].getAttribute('data-tab') === ui.tab;
+      tabs[i].classList.toggle('on', on);
+      tabs[i].setAttribute('aria-selected', on ? 'true' : 'false');
+    }
+    $('tabModelCount').textContent = counts.all || 0;
+    $('tabMotionCount').textContent = motions.length || 0;
+    document.body.classList.toggle('motions-mode', isMotion);
+  }
+
+  function promptRenameMotion(m) {
+    var input = null;
+    openModal({
+      title: '重命名动作',
+      kind: 'rename-motion',
+      buildBody: function (body) {
+        var label = document.createElement('label');
+        label.className = 'field-label';
+        label.textContent = '动作名称';
+        input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'modal-input';
+        input.maxLength = 120;
+        input.value = m.name || '';
+        input.setAttribute('autocomplete', 'off');
+        body.appendChild(label);
+        body.appendChild(input);
+      },
+      buttons: [
+        { label: '取消', kind: 'ghost', onClick: function (h) { h.close(); } },
+        {
+          label: '保存', kind: 'primary', id: 'motionRenameSave',
+          onClick: function (h) {
+            var name = (input.value || '').trim();
+            if (!name) { setModalError('名称不能为空'); input.focus(); return; }
+            h.setBusy(true);
+            api('/api/motions/' + encodeURIComponent(m.id) + '/rename', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: name })
+            }).then(function (res) {
+              h.setBusy(false);
+              h.close();
+              toast('已重命名为「' + res.name + '」');
+              loadMotions(false);
+            }).catch(function (e) {
+              h.setBusy(false);
+              setModalError(e.message);
+            });
+          }
+        }
+      ],
+      onOpen: function () { if (input) { input.focus(); input.select(); } }
+    });
+  }
+
+  function promptDeleteMotion(m) {
+    openModal({
+      title: '删除动作',
+      kind: 'delete-motion',
+      buildBody: function (body) {
+        var p1 = document.createElement('p');
+        p1.className = 'modal-text';
+        p1.textContent = '将把「' + m.name + '」的整个动作文件夹送入 Windows 回收站，动作库和查看页「动作库」中不再显示。';
+        var p2 = document.createElement('p');
+        p2.className = 'modal-note';
+        p2.textContent = '不会影响任何模型；回收站里可以找回。';
+        body.appendChild(p1);
+        body.appendChild(p2);
+      },
+      buttons: [
+        { label: '取消', kind: 'ghost', onClick: function (h) { h.close(); } },
+        {
+          label: '送入回收站', kind: 'danger', id: 'motionDeleteConfirm',
+          onClick: function (h) {
+            h.setBusy(true);
+            api('/api/motions/' + encodeURIComponent(m.id), { method: 'DELETE' })
+              .then(function () {
+                h.setBusy(false);
+                h.close();
+                toast('已送入回收站');
+                loadMotions(false);
+              })
+              .catch(function (e) {
+                h.setBusy(false);
+                setModalError(e.message);
+              });
+          }
+        }
+      ]
+    });
+  }
+
+  function buildMotionCard(m) {
+    var card = document.createElement('article');
+    card.className = 'card motion-card';
+    card.dataset.motionId = m.id;
+    card.title = (m.name || '') + (m.sourceFile ? '\n来源文件：' + m.sourceFile : '') +
+      (m.sourceModelName ? '\n来源模型：' + m.sourceModelName : '');
+
+    var cover = document.createElement('div');
+    cover.className = 'motion-cover';
+    cover.innerHTML = '<svg viewBox="0 0 24 24" width="34" height="34" aria-hidden="true"><path d="M8 5.5v13l11-6.5z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>';
+    var dur = document.createElement('span');
+    dur.className = 'motion-dur';
+    dur.textContent = fmtMotionTime(m.duration);
+    cover.appendChild(dur);
+    card.appendChild(cover);
+
+    var actions = document.createElement('div');
+    actions.className = 'card-actions';
+    function actBtn(act, title, cls) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('data-act', act);
+      btn.title = title;
+      btn.setAttribute('aria-label', title);
+      if (cls) btn.className = cls;
+      btn.innerHTML = ACTION_ICONS[act];
+      btn.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (act === 'rename') promptRenameMotion(m);
+        else if (act === 'del') promptDeleteMotion(m);
+      });
+      return btn;
+    }
+    actions.appendChild(actBtn('rename', '重命名动作'));
+    actions.appendChild(actBtn('del', '删除（送入回收站）', 'del'));
+    card.appendChild(actions);
+
+    var body = document.createElement('div');
+    body.className = 'card-body';
+    var name = document.createElement('div');
+    name.className = 'card-name';
+    name.textContent = m.name || m.id;
+    body.appendChild(name);
+
+    var meta = document.createElement('div');
+    meta.className = 'card-meta';
+    var badge = document.createElement('span');
+    badge.className = 'src-badge motion';
+    badge.textContent = m.origin === 'glb' ? '模型提取' : '动作';
+    meta.appendChild(badge);
+    if (m.frames) {
+      var fr = document.createElement('span');
+      fr.textContent = m.frames + ' 帧';
+      meta.appendChild(fr);
+    }
+    if (m.duration) {
+      var dot = document.createElement('span');
+      dot.className = 'dot';
+      dot.textContent = '·';
+      meta.appendChild(dot);
+      var du = document.createElement('span');
+      du.textContent = fmtMotionTime(m.duration);
+      meta.appendChild(du);
+    }
+    body.appendChild(meta);
+
+    var meta2 = document.createElement('div');
+    meta2.className = 'card-meta';
+    if (m.sourceModelName) {
+      var src = document.createElement('span');
+      src.textContent = '来自模型：' + m.sourceModelName;
+      meta2.appendChild(src);
+    } else if (m.sourceFile) {
+      var sf = document.createElement('span');
+      sf.textContent = m.sourceFile;
+      meta2.appendChild(sf);
+    }
+    var dt = document.createElement('span');
+    dt.textContent = fmtDate(m.importedAt);
+    meta2.appendChild(dt);
+    body.appendChild(meta2);
+
+    card.appendChild(body);
+    return card;
+  }
+
+  function renderMotions() {
+    var list = filteredMotions();
+    var grid = $('motionGrid');
+    grid.innerHTML = '';
+    $('libSub').textContent = motions.length
+      ? '共 ' + motions.length + ' 个动作' + (list.length !== motions.length ? ' · 当前显示 ' + list.length + ' 个' : '') +
+        ' · 动作独立保存在本地 data\\motions 文件夹，可在任意旧格式 CUA 模型查看页套用'
+      : '还没有动作';
+
+    if (!motions.length) {
+      $('motionEmpty').hidden = false;
+      return;
+    }
+    if (!list.length) {
+      $('noMatch').hidden = false;
+      return;
+    }
+    grid.hidden = false;
+    var frag = document.createDocumentFragment();
+    list.forEach(function (m) { frag.appendChild(buildMotionCard(m)); });
+    grid.appendChild(frag);
+  }
+
+  function renderModels() {
     var list = filteredModels();
     var grid = $('grid');
     grid.innerHTML = '';
@@ -891,20 +1209,14 @@
       : '还没有模型';
 
     if (!models.length) {
-      grid.hidden = true;
       $('empty').hidden = false;
-      $('noMatch').hidden = true;
       return;
     }
     if (!list.length) {
-      grid.hidden = true;
-      $('empty').hidden = true;
       $('noMatch').hidden = false;
       return;
     }
     grid.hidden = false;
-    $('empty').hidden = true;
-    $('noMatch').hidden = true;
 
     var thumbBusy = {};
     jobs.forEach(function (j) {
@@ -914,6 +1226,35 @@
     var frag = document.createDocumentFragment();
     list.forEach(function (m) { frag.appendChild(buildCard(m, thumbBusy)); });
     grid.appendChild(frag);
+  }
+
+  function loadMotions(restoreScroll) {
+    return api('/api/motions').then(function (res) {
+      motions = Array.isArray(res.motions) ? res.motions : [];
+      render();
+      if (restoreScroll && pendingScroll > 0) {
+        var y = pendingScroll;
+        pendingScroll = 0;
+        requestAnimationFrame(function () { window.scrollTo(0, y); });
+      }
+    }).catch(function (e) {
+      if (ui.tab === 'motions') $('libSub').textContent = '读取动作库失败：' + e.message;
+    });
+  }
+
+  function render() {
+    var isMotion = ui.tab === 'motions';
+    $('libTitle').textContent = isMotion ? '动作库' : '模型库';
+    $('grid').hidden = true;
+    $('empty').hidden = true;
+    $('motionGrid').hidden = true;
+    $('motionEmpty').hidden = true;
+    $('noMatch').hidden = true;
+    $('noMatch').querySelector('h2').textContent = isMotion ? '没有匹配的动作' : '没有匹配的模型';
+    $('noMatch').querySelector('p').textContent = isMotion ? '换个关键词试试。' : '换个关键词，或者切回「全部」来源。';
+    syncTabs();
+    if (isMotion) renderMotions();
+    else renderModels();
   }
 
   function loadModels(restoreScroll) {
@@ -969,7 +1310,19 @@
   }
   $('pickBtn').addEventListener('click', requestPick);
   $('emptyPick').addEventListener('click', requestPick);
+  if ($('motionPick')) $('motionPick').addEventListener('click', requestPick);
   $('settingsBtn').addEventListener('click', openSettings);
+  $('libTabs').addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest ? e.target.closest('button[data-tab]') : null;
+    if (!btn) return;
+    var tab = btn.getAttribute('data-tab') === 'motions' ? 'motions' : 'models';
+    if (tab === ui.tab) return;
+    ui.tab = tab;
+    syncToolbar();
+    saveUi(false);
+    window.scrollTo(0, 0);
+    render();
+  });
 
   var veil = $('dropVeil');
   var dragDepth = 0;
@@ -1305,11 +1658,13 @@
 
   syncToolbar();
   loadModels(true);
+  loadMotions(true);
   refreshJobs();
   setInterval(backgroundPoll, 2000);
   window.addEventListener('pageshow', function (e) {
     if (e.persisted) {
       loadModels(false);
+      loadMotions(false);
       refreshJobs();
     }
   });

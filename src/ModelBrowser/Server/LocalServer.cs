@@ -25,6 +25,7 @@ public sealed class LocalServer : IAsyncDisposable
     private readonly BackgroundStore _background;
     private readonly ViewerStateStore _viewerState;
     private readonly MaterialStore _materials;
+    private readonly MotionStore _motions;
     private readonly ImportService _import;
     private readonly object _logLock = new();
 
@@ -52,7 +53,10 @@ public sealed class LocalServer : IAsyncDisposable
         _background = new BackgroundStore(_dataRoot, msg => ServerLog("BG " + msg));
         _viewerState = new ViewerStateStore(_dataRoot, msg => ServerLog("VIEWER " + msg));
         _materials = new MaterialStore(_dataRoot, msg => ServerLog("MAT " + msg));
-        _import = new ImportService(_dataRoot, _library, () => BaseUrl, Token, msg => ServerLog("IMPORT " + msg));
+        _motions = new MotionStore(_dataRoot, _library, msg => ServerLog("MOTION " + msg));
+        try { _motions.MigrateLegacyModels(); }
+        catch (Exception ex) { ServerLog("MOTION migrate failed: " + ex.Message); }
+        _import = new ImportService(_dataRoot, _library, _motions, () => BaseUrl, Token, msg => ServerLog("IMPORT " + msg));
     }
 
     public static LocalServer Start(string webRoot, string dataRoot, string appVersion)
@@ -321,6 +325,91 @@ public sealed class LocalServer : IAsyncDisposable
                 return;
             }
 
+            // /api/motions — independent motion library (decoupled from models)
+            if (seg.Length >= 2 && seg[1] == "motions")
+            {
+                if (seg.Length == 2)
+                {
+                    if (method != "GET") { await MethodNotAllowedAsync(res); return; }
+                    await WriteJsonAsync(res, 200, new { motions = _motions.ListAll() });
+                    return;
+                }
+                var motionId = Uri.UnescapeDataString(seg[2]);
+                if (!MotionStore.IsValidId(motionId))
+                {
+                    await WriteJsonAsync(res, 400, new { error = "动作 id 无效" });
+                    return;
+                }
+                if (seg.Length == 3 && method == "DELETE")
+                {
+                    var rec = _motions.Get(motionId);
+                    if (rec == null) { await WriteJsonAsync(res, 404, new { error = "动作不存在" }); return; }
+                    if (!_motions.Delete(motionId, out var delErr))
+                    {
+                        await WriteJsonAsync(res, 500, new { error = delErr });
+                        return;
+                    }
+                    ServerLog("motion deleted to recycle bin " + motionId + " " + rec.Name);
+                    await WriteJsonAsync(res, 200, new { ok = true, id = motionId });
+                    return;
+                }
+                if (seg.Length == 4 && seg[3] == "data" && method == "GET")
+                {
+                    if (_motions.Get(motionId) == null)
+                    {
+                        await WriteJsonAsync(res, 404, new { error = "动作不存在" });
+                        return;
+                    }
+                    try
+                    {
+                        await WriteJsonAsync(res, 200, _motions.GetPayload(motionId));
+                    }
+                    catch (KeyNotFoundException)
+                    {
+                        await WriteJsonAsync(res, 404, new { error = "动作不存在" });
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        await WriteJsonAsync(res, 400, new { error = "读取动作失败：" + ex.Message });
+                    }
+                    return;
+                }
+                if (seg.Length == 4 && seg[3] == "rename" && method == "POST")
+                {
+                    if (_motions.Get(motionId) == null)
+                    {
+                        await WriteJsonAsync(res, 404, new { error = "动作不存在" });
+                        return;
+                    }
+                    var body = await ReadBodyAsync(req);
+                    string? name = null;
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(body);
+                        if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                            doc.RootElement.TryGetProperty("name", out var ne) &&
+                            ne.ValueKind == JsonValueKind.String)
+                            name = ne.GetString();
+                    }
+                    catch (JsonException) { throw new ArgumentException("请求 JSON 格式错误"); }
+                    if (name == null)
+                    {
+                        await WriteJsonAsync(res, 400, new { error = "缺少 name" });
+                        return;
+                    }
+                    var updated = _motions.Rename(motionId, name);
+                    if (updated == null)
+                    {
+                        await WriteJsonAsync(res, 404, new { error = "动作不存在" });
+                        return;
+                    }
+                    await WriteJsonAsync(res, 200, updated);
+                    return;
+                }
+                await WriteJsonAsync(res, 404, new { error = "接口不存在", path });
+                return;
+            }
+
             // /api/models/<id>/...
             if (seg.Length >= 3 && seg[1] == "models")
             {
@@ -478,8 +567,20 @@ public sealed class LocalServer : IAsyncDisposable
                         await WriteJsonAsync(res, 400, new { error = "读取模型材质列表失败：" + ex.Message });
                         return;
                     }
-                    var result = _materials.Paste(id, body, new HashSet<string>(targetNames, StringComparer.Ordinal));
-                    await WriteJsonAsync(res, 200, result);
+                    var targetSet = new HashSet<string>(targetNames, StringComparer.Ordinal);
+                    var result = _materials.Paste(id, body, targetSet);
+                    var stateResult = _viewerState.PasteStates(id, body, targetSet);
+                    await WriteJsonAsync(res, 200, new
+                    {
+                        applied = result.Applied,
+                        matched = result.Matched,
+                        unmatched = result.Unmatched,
+                        config = result.Config,
+                        statesApplied = stateResult.Applied,
+                        states = stateResult.States,
+                        statesSkipped = stateResult.Skipped,
+                        statesMissing = stateResult.Missing,
+                    });
                     return;
                 }
 

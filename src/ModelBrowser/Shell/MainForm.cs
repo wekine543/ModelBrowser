@@ -342,10 +342,10 @@ public sealed class MainForm : Form
     {
         using var dlg = new OpenFileDialog
         {
-            Title = "选择模型或 VaM 导出",
+            Title = "选择模型、VaM 导出或动作",
             Multiselect = true,
             CheckFileExists = true,
-            Filter = "GLB 模型 (*.glb)|*.glb|VaM 导出 (*.assetbundle)|*.assetbundle|全部文件 (*.*)|*.*",
+            Filter = "支持的导入文件 (*.glb;*.assetbundle;*.p2cm)|*.glb;*.assetbundle;*.p2cm|GLB 模型 (*.glb)|*.glb|VaM 导出 (*.assetbundle)|*.assetbundle|动作文件 (*.p2cm)|*.p2cm|全部文件 (*.*)|*.*",
         };
         if (dlg.ShowDialog(this) == DialogResult.OK)
             DispatchPaths(dlg.FileNames, "picker");

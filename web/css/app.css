@@ -162,6 +162,53 @@ select#sort option { background: #1a2130; color: #e8eef7; }
 .src-badge.p2c { color: #9ec7ff; background: rgba(80, 130, 240, .16); border-color: rgba(110, 160, 250, .4); }
 .src-badge.glb { color: #a8e6c6; background: rgba(56, 190, 130, .12); border-color: rgba(86, 209, 154, .35); }
 
+
+/* ---------------------------------------------------- model / motion tabs -- */
+.lib-tabs {
+  display: inline-flex; padding: 3px; gap: 3px; flex: 0 0 auto;
+  background: rgba(255, 255, 255, .05); border: 1px solid var(--line); border-radius: 11px;
+}
+.lib-tabs button {
+  border: 0; background: none; color: #98a7be; font-size: 13px; font-weight: 500;
+  padding: 0 14px; height: 32px; border-radius: 8px; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 6px;
+  transition: background .15s, color .15s;
+}
+.lib-tabs button b { font-size: 11px; font-weight: 500; color: #7686a0; }
+.lib-tabs button:hover { color: #d7e2f3; }
+.lib-tabs button.on { background: rgba(91, 143, 232, .24); color: #eef5ff; }
+.lib-tabs button.on b { color: #a9c4f2; }
+body.motions-mode #sourceFilter { display: none; }
+body.motions-mode select#sort { display: none; }
+.motion-cards { grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); }
+.card.motion-card { cursor: default; }
+.motion-cover {
+  position: relative; aspect-ratio: 16 / 7; overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
+  background:
+    radial-gradient(90% 120% at 15% 20%, rgba(110, 160, 255, .24) 0%, transparent 60%),
+    linear-gradient(135deg, #233150 0%, #171f31 72%);
+  color: #b7cdf5;
+}
+.motion-cover::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: repeating-linear-gradient(90deg, rgba(150, 185, 255, .07) 0 2px, transparent 2px 13px);
+}
+.motion-cover svg { opacity: .9; filter: drop-shadow(0 6px 14px rgba(20, 40, 90, .5)); }
+.motion-dur {
+  position: absolute; right: 8px; bottom: 7px; z-index: 2;
+  font-size: 10.5px; font-variant-numeric: tabular-nums;
+  padding: 1px 6px; border-radius: 6px;
+  color: #d8e6ff; background: rgba(10, 15, 26, .62);
+  border: 1px solid rgba(140, 170, 230, .25);
+}
+.card.motion-card .card-actions { opacity: 1; transform: none; }
+.card.motion-card .card-actions button { background: rgba(12, 16, 24, .6); }
+.card.motion-card:hover .card-actions button { background: rgba(12, 16, 24, .78); }
+@media (max-width: 980px) {
+  .lib-head { flex-wrap: wrap; gap: 10px; }
+}
+
 /* -------------------------------------------------------- empty states -- */
 .empty-state {
   text-align: center; padding: 64px 20px 50px;

@@ -43,11 +43,16 @@
 <main class="page">
   <div class="lib-head">
     <div>
-      <h1>模型库</h1>
+      <h1 id="libTitle">模型库</h1>
       <p id="libSub">正在读取模型库…</p>
+    </div>
+    <div class="lib-tabs" id="libTabs" role="tablist" aria-label="模型库与动作库切换">
+      <button type="button" class="on" data-tab="models" role="tab" aria-selected="true">模型 <b id="tabModelCount">0</b></button>
+      <button type="button" data-tab="motions" role="tab" aria-selected="false">动作 <b id="tabMotionCount">0</b></button>
     </div>
   </div>
   <section id="grid" class="cards" aria-live="polite"></section>
+  <section id="motionGrid" class="cards motion-cards" aria-live="polite" hidden></section>
 
   <section id="empty" class="empty-state" hidden>
     <div class="empty-icon">
@@ -59,6 +64,18 @@
     <h2>模型库还是空的</h2>
     <p>把 <b>.glb</b> 模型或 VaM 导出的 <b>.assetbundle</b>（连同同名 <b>.assetbundle.p2c</b> 文件夹）拖进窗口，或点击「导入文件…」。模型会收进本地数据文件夹，入库后自动生成缩略图。</p>
     <button id="emptyPick" class="btn primary" type="button">导入文件…</button>
+  </section>
+
+  <section id="motionEmpty" class="empty-state" hidden>
+    <div class="empty-icon">
+      <svg viewBox="0 0 64 64" width="58" height="58" aria-hidden="true">
+        <rect x="8" y="13" width="48" height="38" rx="9" fill="none" stroke="currentColor" stroke-width="2.6"/>
+        <path d="M27 24.5l14 7.5-14 7.5z" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round"/>
+      </svg>
+    </div>
+    <h2>动作库还是空的</h2>
+    <p>把 PersonToCUAMotion 录制的 <b>.p2cm</b> 动作文件拖进窗口，或点击「导入动作…」。动作独立保存在本地 <b>data\motions</b> 文件夹，可在任意旧格式 CUA 模型查看页底部「动作库」中套用。</p>
+    <button id="motionPick" class="btn primary" type="button">导入动作…</button>
   </section>
 
   <section id="noMatch" class="empty-state" hidden>
@@ -87,7 +104,7 @@
 <div class="drop-veil" id="dropVeil">
   <div>
     <b>松开导入</b>
-    <span>.glb 模型 · .assetbundle 导出（自动转换 GLB）</span>
+    <span>.glb 模型 · .assetbundle 导出（自动转换 GLB） · .p2cm 动作</span>
   </div>
 </div>
 
