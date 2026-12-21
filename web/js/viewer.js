@@ -352,8 +352,9 @@
   var HAIR_ANG_RATE = 22;      // joint drive rate (1/s) at full stiffness
   var HAIR_SOLVER_ITERS = 3;
   var HAIR_MAX_STEP = 0.12;    // max particle displacement per substep (m)
-  var HAIR_DEFAULTS = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
-  var hairCfg = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
+  var HAIR_CONTACT_MU = 0.55;  // Coulomb friction between hair and body/clothes
+  var HAIR_DEFAULTS = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0 };
+  var hairCfg = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0 };
   // Slider upper bounds are not fixed: each slider has an x2 button that
   // doubles its adjustable range upper bound on demand (persisted viewer-side).
   var HAIR_SLIDER_MAX_DEF = { gravity: 3, weight: 3, air: 4, collide: 100, root: 100, mid: 100, tip: 100, swing: 2 };
@@ -424,7 +425,7 @@
     hairCfg.mid = hairClamp(src.mid, 0, hairSliderMax.mid, 5);
     hairCfg.tip = hairClamp(src.tip, 0, hairSliderMax.tip, 0);
     hairCfg.swing = hairClamp(src.swing, 0, hairSliderMax.swing, 1.0);
-    hairCfg.collide = hairClamp(src.collide, 0, hairSliderMax.collide, 25);
+    hairCfg.collide = hairClamp(src.collide, 0, hairSliderMax.collide, 0);
   }
 
   function hairBoneRecord(o) {
@@ -787,6 +788,7 @@
         cur: rest.map(function (v) { return v.clone(); }),
         prev: rest.map(function (v) { return v.clone(); }),
         push: rest.map(function () { return new THREE.Vector3(); }),
+        vel: rest.map(function () { return new THREE.Vector3(); }),
         seg: seg, hang: hang, system: sysIdx, reff: null,
         totalLen: totalLen
       });
@@ -903,8 +905,8 @@
   //   2. iterate: segment-length constraint, angular joint drive toward the
   //      rest direction rotated with the head (only when stiffness > 0),
   //      body collider push-out,
-  //   3. feed the collision displacement back to the velocity with the
-  //      bounce slider deciding how elastic the contact is.
+  //   3. contact velocity: kill outward rebound, apply Coulomb friction and
+  //      only the small restitution selected by the bounce slider.
   function stepHair(h) {
     var hs = hairSystem;
     var qd = hs.qd;
@@ -915,7 +917,11 @@
     var pRoot = hairCfg.root * 0.01;
     var pMid = hairCfg.mid * 0.01;
     var pTip = hairCfg.tip * 0.01;
-    var bounce = Math.max(0, Math.min(1, hairCfg.collide * 0.01));
+    // Restitution: the slider stays gentle (25% -> ~2%, 100% -> 30%) so a
+    // contact absorbs energy and the lock drapes on the body instead of
+    // springing back; 0 = completely inelastic.
+    var bounceRaw = Math.max(0, Math.min(hairSliderMax.collide, hairCfg.collide) * 0.01);
+    var bounce = Math.max(0, Math.min(1, 0.3 * bounceRaw * bounceRaw));
     var gAcc = HAIR_G * gravK * hs.scale;
     // Weight = inertia: heavier hair resists small disturbances and settles
     // faster (velocity damping and internal friction both scale with it).
@@ -948,7 +954,7 @@
       var kFloor = styled ? (ch.totalLen < 0.16 ? 0.72 : 0.55) : 0;
       var kIntChain = styled ? Math.min(0.6, kInt * 1.6 + 0.08) : kInt;
       var gAccC = gAcc * gChain;
-      var cur = ch.cur, prev = ch.prev, seg = ch.seg, push = ch.push;
+      var cur = ch.cur, prev = ch.prev, seg = ch.seg, push = ch.push, vel = ch.vel;
       // --- 1. root pinned, free particles integrated (Verlet) ---------------
       _hv2.copy(ch.rest[0]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
       cur[0].copy(_hv2);
@@ -958,8 +964,9 @@
         var dl = _hv1.length();
         if (dl > maxDisp) _hv1.multiplyScalar(maxDisp / dl);
         prev[j].copy(cur[j]);
+        _hv1.y -= gAccC * h * h;
         cur[j].add(_hv1);
-        cur[j].y -= gAccC * h * h;
+        vel[j].copy(_hv1);
         push[j].set(0, 0, 0);
       }
       // internal friction: pull each joint's velocity toward its parent's
@@ -1006,11 +1013,28 @@
         hairCollidePoint(cur[j4], hs, ch, j4, _hc1);
         push[j4].add(_hc1);
       }
-      // feed the collision push back into the Verlet velocity: bounce = 0
-      // removes the outward rebound (hair slides on the body), bounce = 1
-      // keeps all of it
+      // --- 3. contact velocity: inelastic normal response + Coulomb friction -
+      // A joint that touched the body this substep gets its outward rebound
+      // removed (except the tiny restitution set by the bounce slider) and its
+      // tangential motion resisted by friction proportional to the collision
+      // impulse. This is what lets a lock fall ONTO a shoulder and drape down
+      // along the collider instead of being kicked off and kinking.
       for (var j5 = 1; j5 < n; j5++) {
-        if (bounce < 0.999) prev[j5].addScaledVector(push[j5], 1 - bounce);
+        var pl = push[j5].length();
+        if (pl <= 1e-7) continue;
+        _hv1.copy(push[j5]).multiplyScalar(1 / pl);          // outward normal
+        _hv2.copy(cur[j5]).sub(prev[j5]);                     // implicit velocity * h
+        var dn = _hv2.dot(_hv1);
+        _hv3.copy(_hv2).addScaledVector(_hv1, -dn);           // tangential part
+        var dtl = _hv3.length();
+        if (dtl > 1e-9) {
+          var loss = Math.min(dtl, HAIR_CONTACT_MU * pl);
+          _hv3.multiplyScalar((dtl - loss) / dtl);
+        }
+        var vin = vel[j5].dot(_hv1);                         // pre-solve normal speed
+        var dnOut = vin < 0 ? -bounce * vin : 0;              // restitution
+        // encode the post-contact velocity into prev for the next Verlet step
+        prev[j5].copy(cur[j5]).addScaledVector(_hv3, -1).addScaledVector(_hv1, -dnOut);
       }
     }
   }
@@ -1034,7 +1058,7 @@
 
   (function bindHairCfgUi() {
     var mins = { gravity: 0, weight: 0.1, air: 0, collide: 0, root: 0, mid: 0, tip: 0, swing: 0 };
-    var fb = { gravity: 1.0, weight: 1.0, air: 1.0, collide: 25, root: 12, mid: 5, tip: 0, swing: 1.0 };
+    var fb = { gravity: 1.0, weight: 1.0, air: 1.0, collide: 0, root: 12, mid: 5, tip: 0, swing: 1.0 };
     HAIR_SLIDER_UI.forEach(function (d) {
       var key = d[0];
       var el = $(d[1]);

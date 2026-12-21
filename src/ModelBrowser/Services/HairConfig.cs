@@ -15,8 +15,8 @@ public sealed class HairConfig
     public double Tip { get; set; } = 0;
     /// <summary>Styled short-lock (bangs) swing multiplier (0..1e9, 1 = default; viewer range is user-expandable).</summary>
     public double Swing { get; set; } = 1.0;
-    /// <summary>Body-collision bounce in percent (0 = absorb, 100 = full bounce; viewer range is user-expandable).</summary>
-    public double Collide { get; set; } = 25;
+    /// <summary>Body-collision bounce in percent (0 = absorb / drape, higher = springier; viewer range is user-expandable).</summary>
+    public double Collide { get; set; } = 0;
 
     public static HairConfig Normalize(HairConfig? c)
     {
@@ -30,7 +30,7 @@ public sealed class HairConfig
             Mid = Clamp(c.Mid, 0, 1e9, 5),
             Tip = Clamp(c.Tip, 0, 1e9, 0),
             Swing = Clamp(c.Swing, 0, 1e9, 1.0),
-            Collide = Clamp(c.Collide, 0, 1e9, 25),
+            Collide = Clamp(c.Collide, 0, 1e9, 0),
         };
     }
 
