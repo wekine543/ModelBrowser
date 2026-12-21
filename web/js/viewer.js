@@ -948,9 +948,26 @@
       var d2 = t2x * lamx + t2y * lamy + t2z * lamz;
       var vx = (lamx - t1x * d1) / l1, vy = (lamy - t1y * d1) / l1, vz = (lamz - t1z * d1) / l1;
       var ux = (lamx - t2x * d2) / l2, uy = (lamy - t2y * d2) / l2, uz = (lamz - t2z * d2) / l2;
-      p1.x += w1 * vx * aUse; p1.y += w1 * vy * aUse; p1.z += w1 * vz * aUse;
-      p2.x -= w2 * (ux + vx) * aUse; p2.y -= w2 * (uy + vy) * aUse; p2.z -= w2 * (uz + vz) * aUse;
-      p3.x += w3 * ux * aUse; p3.y += w3 * uy * aUse; p3.z += w3 * uz * aUse;
+      // Per-joint correction (unscaled by alpha yet).
+      var d1x = w1 * vx * aUse, d1y = w1 * vy * aUse, d1z = w1 * vz * aUse;
+      var d2x = -w2 * (ux + vx) * aUse, d2y = -w2 * (uy + vy) * aUse, d2z = -w2 * (uz + vz) * aUse;
+      var d3x = w3 * ux * aUse, d3y = w3 * uy * aUse, d3z = w3 * uz * aUse;
+      // The Newton step is linearised; for a large curvature error (fast
+      // animation pose jump, mm-sized segments on short styled locks) it can
+      // overshoot and pump energy until the chain explodes (metres per
+      // substep). Clamp the joint displacement per substep to a fraction of
+      // the shorter segment: the bend still converges, just over a few
+      // substeps instead of one giant leap.
+      var maxMove = 0.30 * (l1 < l2 ? l1 : l2);
+      var mx2 = d1x * d1x + d1y * d1y + d1z * d1z;
+      var m2 = d2x * d2x + d2y * d2y + d2z * d2z;
+      var m3 = d3x * d3x + d3y * d3y + d3z * d3z;
+      var mm = mx2 > m2 ? mx2 : m2; if (m3 > mm) mm = m3;
+      var cap = 1;
+      if (mm > maxMove * maxMove) cap = maxMove / Math.sqrt(mm);
+      p1.x += d1x * cap; p1.y += d1y * cap; p1.z += d1z * cap;
+      p2.x += d2x * cap; p2.y += d2y * cap; p2.z += d2z * cap;
+      p3.x += d3x * cap; p3.y += d3y * cap; p3.z += d3z * cap;
     }
   }
 
