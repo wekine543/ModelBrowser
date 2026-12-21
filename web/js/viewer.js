@@ -688,6 +688,65 @@
     for (j = 1; j < n; j++) hairCollidePoint(ch.cur[j], hs, ch, j);
   }
 
+  // Distance-constraint solve for one chain: linearized SHAKE projection
+  // (tridiagonal system, O(n) per Newton sweep) with the root pinned at
+  // infinite mass. It computes the minimum-norm correction, so the centre of
+  // mass never rises and the solver cannot pump energy into high-frequency
+  // folds even with 20-32 bones per chain (unlike a root->tip "follow the
+  // leader" pass, which became unstable once bones per chain were raised).
+  function hairSolveLengths(ch) {
+    var n = ch.rest.length, m = n - 1;
+    if (m <= 0) return;
+    var cur = ch.cur, seg = ch.seg;
+    var nx = ch.skNx, ny = ch.skNy, nz = ch.skNz;
+    var a = ch.skA, b = ch.skB, c = ch.skC, x = ch.skX;
+    for (var it = 0; it < 12; it++) {
+      var maxErr = 0;
+      for (var i = 0; i < m; i++) {
+        var p0 = cur[i], p1 = cur[i + 1];
+        var dx = p1.x - p0.x, dy = p1.y - p0.y, dz = p1.z - p0.z;
+        var l = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (l < 1e-9) {
+          var td = seg[i].tdir;
+          dx = td.x; dy = td.y; dz = td.z; l = 1;
+        }
+        nx[i] = dx / l; ny[i] = dy / l; nz[i] = dz / l;
+        var sl = seg[i].len;
+        b[i] = sl - l;
+        var rel = Math.abs(l - sl) / Math.max(sl, 1e-9);
+        if (rel > maxErr) maxErr = rel;
+      }
+      if (maxErr < 2e-4) break;
+      for (var i2 = 0; i2 < m; i2++) {
+        a[i2] = i2 === 0 ? 1 : 2;
+        if (i2 < m - 1) {
+          c[i2] = -(nx[i2] * nx[i2 + 1] + ny[i2] * ny[i2 + 1] + nz[i2] * nz[i2 + 1]);
+        } else c[i2] = 0;
+      }
+      var ok = true;
+      for (var i3 = 1; i3 < m; i3++) {
+        var piv = a[i3 - 1];
+        if (Math.abs(piv) < 1e-12) { ok = false; break; }
+        var f = c[i3 - 1] / piv;
+        a[i3] -= f * c[i3 - 1];
+        b[i3] -= f * b[i3 - 1];
+      }
+      if (!ok || Math.abs(a[m - 1]) < 1e-12) break;
+      x[m - 1] = b[m - 1] / a[m - 1];
+      for (var i4 = m - 2; i4 >= 0; i4--) {
+        if (Math.abs(a[i4]) < 1e-12) x[i4] = 0;
+        else x[i4] = (b[i4] - c[i4] * x[i4 + 1]) / a[i4];
+      }
+      for (var j = 1; j < n; j++) {
+        var cx = x[j - 1] * nx[j - 1], cy = x[j - 1] * ny[j - 1], cz = x[j - 1] * nz[j - 1];
+        if (j < m) {
+          cx -= x[j] * nx[j]; cy -= x[j] * ny[j]; cz -= x[j] * nz[j];
+        }
+        cur[j].x += cx; cur[j].y += cy; cur[j].z += cz;
+      }
+    }
+  }
+
   function writeHairBones() {
     var hs = hairSystem;
     if (!hs) return;
@@ -789,8 +848,15 @@
         prev: rest.map(function (v) { return v.clone(); }),
         push: rest.map(function () { return new THREE.Vector3(); }),
         vel: rest.map(function () { return new THREE.Vector3(); }),
+        skNx: new Float64Array(Math.max(1, rest.length - 1)),
+        skNy: new Float64Array(Math.max(1, rest.length - 1)),
+        skNz: new Float64Array(Math.max(1, rest.length - 1)),
+        skA: new Float64Array(Math.max(1, rest.length - 1)),
+        skB: new Float64Array(Math.max(1, rest.length - 1)),
+        skC: new Float64Array(Math.max(1, rest.length - 1)),
+        skX: new Float64Array(Math.max(1, rest.length - 1)),
         seg: seg, hang: hang, system: sysIdx, reff: null,
-        totalLen: totalLen
+        totalLen: totalLen, micro: totalLen < 0.05
       });
     }
     if (!chains.length) return;
@@ -955,6 +1021,17 @@
       var kIntChain = styled ? Math.min(0.6, kInt * 1.6 + 0.08) : kInt;
       var gAccC = gAcc * gChain;
       var cur = ch.cur, prev = ch.prev, seg = ch.seg, push = ch.push, vel = ch.vel;
+      // Very short fuzz/baby-hair chains (a few centimetres) have millimetre
+      // segments; simulating them as free ropes only adds noise. Keep them
+      // locked to the authored shape and rigidly following the head.
+      if (ch.micro) {
+        for (var jm = 0; jm < n; jm++) {
+          _hv2.copy(ch.rest[jm]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
+          cur[jm].copy(_hv2);
+          prev[jm].copy(_hv2);
+        }
+        continue;
+      }
       // --- 1. root pinned, free particles integrated (Verlet) ---------------
       _hv2.copy(ch.rest[0]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
       cur[0].copy(_hv2);
@@ -977,35 +1054,31 @@
         _hv1.lerp(_hv2, kIntChain);
         prev[jd].copy(cur[jd]).sub(_hv1);
       }
-      // --- 2. constraints: length + joint drive + colliders ------------------
-      for (var it = 0; it < HAIR_SOLVER_ITERS; it++) {
-        for (var j2 = 1; j2 < n; j2++) {
-          var slen = seg[j2 - 1].len;
-          _hv1.copy(cur[j2]).sub(cur[j2 - 1]);
-          var l = _hv1.length();
-          if (l > 1e-9) _hv1.multiplyScalar(1 / l);
-          else _hv1.copy(seg[j2 - 1].tdir);
-          if (it === 0) {
-            // angular joint drive toward the rest direction in head space
-            var u = j2 / (n - 1);
-            var sk = u <= 0.5
-              ? pRoot + (pMid - pRoot) * (u * 2)
-              : pMid + (pTip - pMid) * ((u - 0.5) * 2);
-            var kRest = Math.min(1, Math.max(kFloor, sk * driveScale));
-            if (kRest > 1e-4) {
-              var alpha = 1 - Math.exp(-HAIR_ANG_RATE * kRest * h);
-              _hv1.lerp(seg[j2 - 1].tdir, alpha);
-              if (_hv1.lengthSq() > 1e-12) _hv1.normalize();
-              else _hv1.copy(seg[j2 - 1].tdir);
-            }
-          }
-          cur[j2].copy(cur[j2 - 1]).addScaledVector(_hv1, slen);
+      // --- 2. stiffness: rest-shape spring toward the authored pose rotated
+      // with the head. Each joint is pulled toward its target position
+      // independently (no root->tip kinematic pass, which pumped energy into
+      // the chain during fast head motion); SHAKE redistributes the result
+      // while keeping segment lengths exact.
+      for (var j2 = 1; j2 < n; j2++) {
+        var u = j2 / (n - 1);
+        var sk = u <= 0.5
+          ? pRoot + (pMid - pRoot) * (u * 2)
+          : pMid + (pTip - pMid) * ((u - 0.5) * 2);
+        var kRest = Math.min(1, Math.max(kFloor, sk * driveScale));
+        if (kRest > 1e-4) {
+          var alpha = 1 - Math.exp(-HAIR_ANG_RATE * kRest * h);
+          _hv2.copy(ch.rest[j2]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
+          cur[j2].lerp(_hv2, alpha);
         }
+      }
+      // --- 3. constraints: body colliders + exact segment lengths -----------
+      for (var it = 0; it < 3; it++) {
         for (var j3 = 1; j3 < n; j3++) {
           _hc1.set(0, 0, 0);
           hairCollidePoint(cur[j3], hs, ch, j3, _hc1);
           push[j3].add(_hc1);
         }
+        hairSolveLengths(ch);
       }
       // final collision pass so no joint ends the step inside the body
       for (var j4 = 1; j4 < n; j4++) {
@@ -1013,7 +1086,7 @@
         hairCollidePoint(cur[j4], hs, ch, j4, _hc1);
         push[j4].add(_hc1);
       }
-      // --- 3. contact velocity: inelastic normal response + Coulomb friction -
+      // --- 4. contact velocity: inelastic normal response + Coulomb friction -
       // A joint that touched the body this substep gets its outward rebound
       // removed (except the tiny restitution set by the bounce slider) and its
       // tangential motion resisted by friction proportional to the collision
