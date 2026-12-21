@@ -1516,21 +1516,19 @@
       var ch = hs.chains[ci];
       var n = ch.rest.length;
       if (n < 2) continue;
-      // Only true styled short locks from the secondary hair systems
-      // (system 1/2 bangs / side locks / curls, excluding the <5 cm fuzz that
-      // is already locked to the head below) keep a shape-memory floor, weak
-      // gravity and stronger internal friction. MAIN hair (system 0) is ALWAYS
-      // a free hanging chain: a previous geometric heuristic (chain length /
-      // verticality / depth behind the head) misclassified ~2/3 of the main
-      // long chains as "styled", silently forcing 55% shape memory and 10%
-      // gravity even with every stiffness slider at 0, which left them stuck
-      // and lifted around the shoulders whenever a shoulder collider pushed
-      // them out. Stiffness sliders alone now decide how much shape memory a
-      // main lock has: 0 = no drive at all (fully loose, gravity 1x).
-      var styled = ch.system !== 0 && !ch.hang;
-      var gChain = styled ? 0.10 : 1.0;
-      var kFloor = styled ? (ch.totalLen < 0.16 ? 0.72 : 0.55) : 0;
-      var kIntChain = styled ? Math.min(0.6, kInt * 1.6 + 0.08) : kInt;
+      // No hidden style/geometry heuristics: every lock taller than the 5 cm
+      // fuzz cutoff is a free chain whose shape memory comes ONLY from the
+      // user's stiffness curve (0 = no drive at all, gravity 1x). Earlier the
+      // secondary systems (system 1/2) got a hidden 55-72% shape-memory floor
+      // and 10% gravity, and a length/verticality/depth heuristic further
+      // misclassified side/forward layers of long hair as "styled"; models
+      // like Preview_June (long layers in system 2, fringe in system 1) then
+      // refused to droop even with the whole curve at 0%. Short fringes are
+      // held by raising the root/mid curve points, not by an invisible floor.
+      var styled = false;
+      var gChain = 1.0;
+      var kFloor = 0;
+      var kIntChain = kInt;
       var gAccC = gAcc * gChain;
       var cur = ch.cur, prev = ch.prev, seg = ch.seg, push = ch.push, vel = ch.vel;
       // Very short fuzz/baby-hair chains (a few centimetres) have millimetre
