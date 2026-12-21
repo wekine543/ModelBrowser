@@ -352,8 +352,8 @@
   var HAIR_ANG_RATE = 22;      // joint drive rate (1/s) at full stiffness
   var HAIR_SOLVER_ITERS = 3;
   var HAIR_MAX_STEP = 0.12;    // max particle displacement per substep (m)
-  var HAIR_DEFAULTS = { gravity: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
-  var hairCfg = { gravity: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
+  var HAIR_DEFAULTS = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
+  var hairCfg = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
   var _hv1 = new THREE.Vector3();
   var _hv2 = new THREE.Vector3();
   var _hv3 = new THREE.Vector3();
@@ -374,6 +374,7 @@
   function syncHairCfgUi() {
     var map = [
       ['hpGravity', 'hpGravityVal', hairCfg.gravity, 2, false],
+      ['hpWeight', 'hpWeightVal', hairCfg.weight, 2, false],
       ['hpAir', 'hpAirVal', hairCfg.air, 2, false],
       ['hpCollide', 'hpCollideVal', hairCfg.collide, 0, true],
       ['hpRoot', 'hpRootVal', hairCfg.root, 0, true],
@@ -391,6 +392,7 @@
   function normalizeHairCfg(src) {
     src = src || {};
     hairCfg.gravity = hairClamp(src.gravity, 0, 3, 1.0);
+    hairCfg.weight = hairClamp(src.weight, 0.1, 3, 1.0);
     hairCfg.air = hairClamp(src.air, 0, 4, 1.0);
     hairCfg.root = hairClamp(src.root, 0, 100, 12);
     hairCfg.mid = hairClamp(src.mid, 0, 100, 5);
@@ -884,13 +886,16 @@
     var pTip = hairCfg.tip * 0.01;
     var bounce = Math.max(0, Math.min(1, hairCfg.collide * 0.01));
     var gAcc = HAIR_G * gravK * hs.scale;
+    // Weight = inertia: heavier hair resists small disturbances and settles
+    // faster (velocity damping and internal friction both scale with it).
+    var weight = Math.max(0.1, Math.min(3, hairCfg.weight));
     // exponential velocity damping per substep; air slider scales drag
-    var keep = Math.exp(-(0.45 + 2.1 * air) * h);
+    var keep = Math.exp(-(0.45 + 2.1 * air) * weight * h);
     // internal friction between neighbouring joints of the same lock: a
     // point chain without joint drive would otherwise wrinkle instead of
     // hanging straight; coupling adjacent velocities keeps the lock smooth
     // and makes a loose (stiffness 0) chain find its vertical hang quickly.
-    var kInt = Math.min(0.28, 0.075 + 0.03 * air);
+    var kInt = Math.min(0.45, (0.075 + 0.03 * air) * (0.5 + 0.5 * weight));
     // swing slider loosens/tightens the joint drive (bangs swing more)
     var driveScale = 1 / (0.6 + 0.4 * s);
     var maxDisp = HAIR_MAX_STEP * hs.scale;
@@ -985,6 +990,7 @@
   (function bindHairCfgUi() {
     var defs = [
       ['hpGravity', 'gravity', 0, 3, 1.0],
+      ['hpWeight', 'weight', 0.1, 3, 1.0],
       ['hpAir', 'air', 0, 4, 1.0],
       ['hpCollide', 'collide', 0, 100, 25],
       ['hpRoot', 'root', 0, 100, 12],
@@ -1020,7 +1026,7 @@
     var rst = $('hpReset');
     if (rst) {
       rst.addEventListener('click', function () {
-        hairCfg = { gravity: 0, air: 0, root: 0, mid: 0, tip: 0, swing: 0, collide: 0 };
+        hairCfg = { gravity: 0, weight: 0, air: 0, root: 0, mid: 0, tip: 0, swing: 0, collide: 0 };
         normalizeHairCfg(HAIR_DEFAULTS);
         syncHairCfgUi();
         scheduleSave();
