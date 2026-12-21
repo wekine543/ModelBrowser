@@ -941,22 +941,31 @@
       _hq2.copy(ch.lagQ).multiply(hs.invHeadRestQ);   // lagged head rotation -> model space
       // Gravity only sags the hair while it is actually swinging (rest pose
       // stays exactly the authored hairstyle, so static screenshots match).
-      var motionF = Math.min(1, eAngle / 0.2 + tLen / Math.max(1e-5, tMax));
+      // Motion strength combines head rotation lag, translation lag and the
+      // lag velocity, so gravity keeps acting through a continuous move.
+      var motionF = Math.min(1,
+        eAngle / 0.2 + tLen / Math.max(1e-5, tMax) + ch.lagPW.length() * 0.12 + wMag * 0.04);
+      // Long hanging locks drop fully toward world down; short styled locks
+      // (bangs / side locks) get a weak pull so they sway without collapsing
+      // onto the face. Stiffness sliders attenuate both lag and gravity.
+      var gChain = ch.hang ? 1.0 : Math.min(0.5, Math.max(0.12, ch.totalLen / 0.5 * 0.5));
       // --- rebuild chain: root pinned, segments blend head -> lagged pose --
       _hv2.copy(ch.rest[0]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
       ch.cur[0].copy(_hv2);
-      var kSeg = 4 / Math.max(1, n - 1);
       for (var j = 1; j < n; j++) {
         var u = j / (n - 1);
         var sk = u <= 0.5
           ? pRoot + (pMid - pRoot) * (u * 2)
           : pMid + (pTip - pMid) * ((u - 0.5) * 2);
-        var bend = Math.min(1, Math.pow(u, 1.25) * (1 - 0.9 * sk) * kSeg);
+        // 0 stiffness = fully loose (tip reaches the lagged pose), 100% = rigid
+        var bend = Math.min(1, Math.pow(u, 0.85) * (1 - 0.9 * sk) * 1.1);
         _hq1.copy(qd).slerp(_hq2, bend);
         _hv1.copy(ch.rest[j]).sub(ch.rest[j - 1]).applyQuaternion(_hq1);
-        // gravity sag: blend this segment softly toward world down (stiffer
-        // segments resist; 0 gravity = authored shape untouched)
-        var sag = Math.max(0, Math.min(0.5, 0.12 * gravK * motionF * (1 - 0.8 * sk) * Math.pow(u, 1.6)));
+        // gravity sag: pull this segment toward world down; accumulates along
+        // the chain so a loose lock hangs vertically while the body moves.
+        var gProf = 0.32 + 0.68 * Math.pow(u, 0.9);
+        var sag = Math.max(0, Math.min(0.92,
+          gravK * motionF * (1 - 0.9 * sk) * gChain * gProf * 0.95));
         if (sag > 1e-4) {
           _hv1.normalize();
           _hv3.set(0, -1, 0);
