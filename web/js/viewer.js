@@ -929,6 +929,20 @@
       var ch = hs.chains[ci];
       var n = ch.rest.length;
       if (n < 2) continue;
+      // Styled short locks (bangs / side locks / curls) are bent and shaped
+      // by their own stiffness: unlike long hanging locks they must not be
+      // treated as loose ropes that fold onto the face. They always keep a
+      // shape-memory floor, get much weaker gravity and stronger internal
+      // friction, so they follow the head with a lively inertial sway while
+      // preserving the authored style. Stiffness sliders still raise/lower
+      // them above that floor (0 = floor, 100% = fully rigid).
+      var styled = !ch.hang;
+      var gChain = styled ? 0.10 : 1.0;
+      // Very short locks (bangs) hold their style more firmly than medium
+      // side locks but still sway with inertia.
+      var kFloor = styled ? (ch.totalLen < 0.16 ? 0.72 : 0.55) : 0;
+      var kIntChain = styled ? Math.min(0.6, kInt * 1.6 + 0.08) : kInt;
+      var gAccC = gAcc * gChain;
       var cur = ch.cur, prev = ch.prev, seg = ch.seg, push = ch.push;
       // --- 1. root pinned, free particles integrated (Verlet) ---------------
       _hv2.copy(ch.rest[0]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
@@ -940,7 +954,7 @@
         if (dl > maxDisp) _hv1.multiplyScalar(maxDisp / dl);
         prev[j].copy(cur[j]);
         cur[j].add(_hv1);
-        cur[j].y -= gAcc * h * h;
+        cur[j].y -= gAccC * h * h;
         push[j].set(0, 0, 0);
       }
       // internal friction: pull each joint's velocity toward its parent's
@@ -948,7 +962,7 @@
       for (var jd = n - 1; jd >= 1; jd--) {
         _hv1.copy(cur[jd]).sub(prev[jd]);
         _hv2.copy(cur[jd - 1]).sub(prev[jd - 1]);
-        _hv1.lerp(_hv2, kInt);
+        _hv1.lerp(_hv2, kIntChain);
         prev[jd].copy(cur[jd]).sub(_hv1);
       }
       // --- 2. constraints: length + joint drive + colliders ------------------
@@ -965,7 +979,7 @@
             var sk = u <= 0.5
               ? pRoot + (pMid - pRoot) * (u * 2)
               : pMid + (pTip - pMid) * ((u - 0.5) * 2);
-            var kRest = Math.min(1, sk * driveScale);
+            var kRest = Math.min(1, Math.max(kFloor, sk * driveScale));
             if (kRest > 1e-4) {
               var alpha = 1 - Math.exp(-HAIR_ANG_RATE * kRest * h);
               _hv1.lerp(seg[j2 - 1].tdir, alpha);
