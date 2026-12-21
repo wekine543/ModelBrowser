@@ -750,10 +750,15 @@
       var rest = [], chBones = [];
       var joints = cd.joints || [];
       if (joints.length < 2) continue;
-      var s2 = ('0' + sysIdx).slice(-2) + '_c' + ('0' + (cd.chain !== undefined ? (cd.chain | 0) : ord)).slice(-2) + '_b';
+      // Bone node names: new exports use 3-digit chain ids (c000..) so more
+      // than 99 chains per system can be addressed; older GLBs used 2 digits.
+      var sys2 = ('0' + sysIdx).slice(-2);
+      var chId = cd.chain !== undefined ? (cd.chain | 0) : ord;
+      var pfx3 = 'hair' + sys2 + '_c' + ('00' + chId).slice(-3) + '_b';
+      var pfx2 = 'hair' + sys2 + '_c' + ('0' + chId).slice(-2) + '_b';
       for (var k = 0; k < joints.length; k++) {
         rest.push(new THREE.Vector3(joints[k][0], joints[k][1], joints[k][2]));
-        var bobj = model.getObjectByName('hair' + s2 + k);
+        var bobj = model.getObjectByName(pfx3 + k) || model.getObjectByName(pfx2 + k);
         chBones.push(bobj || null);
       }
       var seg = [];

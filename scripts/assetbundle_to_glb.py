@@ -1283,7 +1283,9 @@ class BundleTextureStore(glbmod.GlbStore):
 # ---------------------------------------------------------------------------
 def convert_bundle(src_path, out_dir, name, mirror=True, tex_flip=True,
                    max_tex_size=0, smooth_edges=True, smooth_levels=1,
-                   log=None, progress=None, hair_width_mm=0.45):
+                   log=None, progress=None, hair_width_mm=0.45,
+                   hair_density=10, hair_points=48,
+                   hair_chains=48, hair_bones=12):
     t0 = time.time()
     log = log or (lambda s: None)
     log('读取资源包: %s' % src_path)
@@ -1294,9 +1296,10 @@ def convert_bundle(src_path, out_dir, name, mirror=True, tex_flip=True,
     res = glbmod.export_glb(
         snap, None, os.path.join(out_dir, glb_name), name,
         mirror=mirror, tex_flip=tex_flip,
-        hair_density=10, hair_points=48, hair_width_mm=hair_width_mm,
+        hair_density=hair_density, hair_points=hair_points, hair_width_mm=hair_width_mm,
         smooth_edges=smooth_edges, smooth_levels=smooth_levels,
-        max_tex_size=max_tex_size, log=log, progress=progress, store=store)
+        max_tex_size=max_tex_size, log=log, progress=progress, store=store,
+        hair_chains=hair_chains, hair_bones=hair_bones)
     res['snapshot'] = snap
     res['info'] = info
     res['elapsed'] = time.time() - t0
@@ -1325,7 +1328,8 @@ def write_report(out_dir, src_path, name, res):
 
 def run_cli_bundle(bundle_path, out_dir, name, progress_on, mirror=True, tex_flip=True,
                    max_tex_size=0, smooth_edges=True, smooth_levels=1, log=print,
-                   hair_width_mm=0.45):
+                   hair_width_mm=0.45, hair_density=10, hair_points=48,
+                   hair_chains=48, hair_bones=12):
     """p2c_to_obj.py 的单文件资源包分支入口，输出格式与旧流程一致。"""
     os.makedirs(out_dir, exist_ok=True)
 
@@ -1341,7 +1345,9 @@ def run_cli_bundle(bundle_path, out_dir, name, progress_on, mirror=True, tex_fli
     res = convert_bundle(bundle_path, out_dir, name, mirror=mirror, tex_flip=tex_flip,
                          max_tex_size=max_tex_size, smooth_edges=smooth_edges,
                          smooth_levels=smooth_levels, log=log, progress=prog,
-                         hair_width_mm=hair_width_mm)
+                         hair_width_mm=hair_width_mm, hair_density=hair_density,
+                         hair_points=hair_points, hair_chains=hair_chains,
+                         hair_bones=hair_bones)
     write_report(out_dir, bundle_path, name, res)
     gc = res['counts']
     log('GLB: %s (%.1f MB) draws=%d verts=%d tris=%d images=%d materials=%d' % (

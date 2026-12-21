@@ -14,6 +14,10 @@ public sealed class AppSettings
     public int HairPoints { get; set; } = 48;
     public bool SmoothEdges { get; set; } = true;
     public double HairWidth { get; set; } = 0;
+    /// <summary>Max synthetic hair bone chains (bundles) per hair system.</summary>
+    public int HairChainsMax { get; set; } = 48;
+    /// <summary>Joints (bones) per synthetic hair chain.</summary>
+    public int HairBonesPerChain { get; set; } = 12;
     public int MaxTexSize { get; set; } = 2048;
     public bool MirrorX { get; set; } = true;
     public bool TexFlip { get; set; } = true;
@@ -83,6 +87,10 @@ public static class AppSettingsStore
         s.HairPoints = Math.Clamp(s.HairPoints, 4, 96);
         if (double.IsNaN(s.HairWidth) || s.HairWidth < 0) s.HairWidth = 0;
         s.HairWidth = Math.Min(s.HairWidth, 5);
+        if (s.HairChainsMax <= 0) s.HairChainsMax = 48;
+        s.HairChainsMax = Math.Clamp(s.HairChainsMax, 8, 192);
+        if (s.HairBonesPerChain <= 0) s.HairBonesPerChain = 12;
+        s.HairBonesPerChain = Math.Clamp(s.HairBonesPerChain, 4, 32);
         if (s.MaxTexSize <= 0) s.MaxTexSize = 2048;
         s.MaxTexSize = Math.Clamp(s.MaxTexSize, 256, 8192);
         if (s.ConvertIdleTimeoutSec <= 0) s.ConvertIdleTimeoutSec = 300;

@@ -934,6 +934,8 @@ def usage():
     print('  --glb-only          只导出 GLB（跳过 OBJ / MTL / 贴图文件 / 网页查看器，供模型浏览器使用）')
     print('  --hair-density N    GLB 每根引导发束细分成多少根发丝（默认 10）')
     print('  --hair-points N     GLB 每根发丝沿长度的采样点数（默认 48；低于引导点数时会降采样，显折线）')
+    print('  --hair-chains N     每套头发最多合成骨链数（默认 48，越大相邻发束越独立）')
+    print('  --hair-bones N      每条合成骨链的骨骼段数（默认 12，越大弯曲越细腻）')
     print('  --max-tex N         GLB 贴图最大边长（像素，默认不缩小；如 2048 把 4K 贴图缩到 2K，省显存）')
     print('  --no-smooth         关闭模型轮廓平滑（默认对皮肤/衣物做 Phong 细分，减少低模折线）')
     print('  --view-max-mb N      GLB 不超过该大小( MB )时内嵌进网页查看器（默认 96）')
@@ -1000,6 +1002,8 @@ def main(argv):
     smooth_edges = True
     hair_density = 10
     hair_points = 48
+    hair_chains = 48
+    hair_bones = 12
     max_tex = 0
     view_max_mb = 96.0
     targets = []
@@ -1055,6 +1059,16 @@ def main(argv):
                 raise SystemExit('参数 %s 缺少数量。' % a)
             hair_points = max(4, int(argv[i + 1]))
             i += 2
+        elif a == '--hair-chains':
+            if i + 1 >= len(argv):
+                raise SystemExit('参数 %s 缺少数量。' % a)
+            hair_chains = max(2, min(256, int(argv[i + 1])))
+            i += 2
+        elif a == '--hair-bones':
+            if i + 1 >= len(argv):
+                raise SystemExit('参数 %s 缺少数量。' % a)
+            hair_bones = max(2, min(48, int(argv[i + 1])))
+            i += 2
         elif a == '--max-tex':
             if i + 1 >= len(argv):
                 raise SystemExit('参数 %s 缺少边长。' % a)
@@ -1106,7 +1120,9 @@ def main(argv):
         return bundlemod.run_cli_bundle(
             p2c, out_dir, safe_base, progress_on,
             mirror=mirror, tex_flip=tex_flip, max_tex_size=max_tex,
-            smooth_edges=smooth_edges, hair_width_mm=hw_mm, log=log)
+            smooth_edges=smooth_edges, hair_width_mm=hw_mm, log=log,
+            hair_density=hair_density, hair_points=hair_points,
+            hair_chains=hair_chains, hair_bones=hair_bones)
 
     log('读取快照: %s' % os.path.join(p2c, 'snapshot.p2cn'))
     raw = unpack_packed(open(os.path.join(p2c, 'snapshot.p2cn'), 'rb').read())
@@ -1138,7 +1154,8 @@ def main(argv):
             smooth_edges=smooth_edges,
             max_tex_size=max_tex,
             log=log,
-            progress=(lambda d, t, lb: emit(d, t, lb)) if progress_on else None)
+            progress=(lambda d, t, lb: emit(d, t, lb)) if progress_on else None,
+            hair_chains=hair_chains, hair_bones=hair_bones)
         lines = []
         lines.append('source: %s' % p2c)
         lines.append('format: %s, rig bones: %d' % (snap['format'], len(snap['bones'])))

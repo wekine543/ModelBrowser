@@ -1080,7 +1080,8 @@ def hair_length_weights(mt):
             for c in lv[:3]]
 
 
-def build_hair_arrays(snap, hi, density, points, width_m, mirror):
+def build_hair_arrays(snap, hi, density, points, width_m, mirror,
+                      hair_chains=HAIR_BONE_CHAINS_MAX, hair_bones=HAIR_BONES_PER_CHAIN):
     """Expand one hair system into (pos, nor, col, idx) arrays.
 
     Every guide strand becomes `density` thin ribbons whose offset from the
@@ -1093,10 +1094,12 @@ def build_hair_arrays(snap, hi, density, points, width_m, mirror):
     mt = snap['materials'][h['mat']]
     meshes = snap['meshes']
     me = meshes[h['mesh']] if 0 <= h['mesh'] < len(meshes) else None
-    return _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror)
+    return _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror,
+                            hair_chains, hair_bones)
 
 
-def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror):
+def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror,
+                     hair_chains=HAIR_BONE_CHAINS_MAX, hair_bones=HAIR_BONES_PER_CHAIN):
     """Worker body of build_hair_arrays; takes the hair entry, material and
     scalp mesh directly so it can run in a separate process."""
     S = h['strands']
@@ -1333,7 +1336,7 @@ def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror):
     # nearest joints along its cluster chain by arc length, so the chain
     # carries the strand from root to tip and a tip contact bends only the
     # lower joints.
-    B = HAIR_BONES_PER_CHAIN
+    B = hair_bones
     work_rp = []
     work_rc = []
     work_roots = []
@@ -1347,7 +1350,7 @@ def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror):
         work_rp.append(rp_w)
         work_rc.append(rc_w)
         work_roots.append(rp_w[0] if rp_w else (0.0, 0.0, 0.0))
-    chain_assign, chain_count = _cluster_chains(work_roots, HAIR_BONE_CHAINS_MAX)
+    chain_assign, chain_count = _cluster_chains(work_roots, hair_chains)
     chain_members = [[] for _ in range(chain_count)]
     for wi, ci in enumerate(chain_assign):
         chain_members[ci].append(wi)
@@ -2090,8 +2093,9 @@ def _pool_task(task):
     if kind == 'stats':
         store = _WORKER_STORE
         return task, store.stats(task[1]), list(store.notes)
-    _, hi, h, mt, me, density, points, width_m, mirror = task
-    res = _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror)
+    _, hi, h, mt, me, density, points, width_m, mirror, hair_chains, hair_bones = task
+    res = _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror,
+                           hair_chains, hair_bones)
     return task, res, []
 
 
@@ -2118,8 +2122,11 @@ def _stats_candidates(mats, used_order):
 def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
                hair_density=10, hair_points=48, hair_width_mm=0.45,
                smooth_edges=True, smooth_levels=1, max_tex_size=0,
-               log=None, progress=None, store=None):
+               log=None, progress=None, store=None,
+               hair_chains=HAIR_BONE_CHAINS_MAX, hair_bones=HAIR_BONES_PER_CHAIN):
     t0 = time.time()
+    hair_chains = max(2, min(256, int(hair_chains)))
+    hair_bones = max(2, min(48, int(hair_bones)))
     log = log or (lambda s: None)
     custom_store = store is not None
     if store is None:
@@ -2363,7 +2370,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         mesh_i = h['mesh']
         me = meshes[mesh_i] if 0 <= mesh_i < len(meshes) else None
         hair_tasks.append(('hair', hi, h, mt, me, hair_density, hair_points,
-                           hair_width_mm / 1000.0, mirror))
+                           hair_width_mm / 1000.0, mirror, hair_chains, hair_bones))
 
     def apply_prefetch(task, val, notes):
         add_notes(notes)
@@ -2379,8 +2386,9 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         if task[0] == 'img':
             apply_prefetch(task, store.image_png(task[1], task[2], task[3]), [])
         else:
-            _, hi, h, mt, me, density, points, width_m, m_ = task
-            res = _build_hair_blob(h, hi, mt, me, density, points, width_m, m_)
+            _, hi, h, mt, me, density, points, width_m, m_, hchains, hbones = task
+            res = _build_hair_blob(h, hi, mt, me, density, points, width_m, m_,
+                                   hchains, hbones)
             apply_prefetch(task, res, [])
 
     run_prefetch(sorted(jobs, key=str) + hair_tasks, apply_prefetch, seq_prefetch)
@@ -2615,7 +2623,8 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
         ha = hair_results.pop(hi, None)
         if ha is None:
             ha = build_hair_arrays(snap, hi, hair_density, hair_points,
-                                   hair_width_mm / 1000.0, mirror)
+                                   hair_width_mm / 1000.0, mirror,
+                                   hair_chains, hair_bones)
         pos, nor, colb, inds, nstr, ntris, morphs, hair_rig = ha
         if not inds:
             continue
@@ -2652,7 +2661,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
                 hair_bones_meta.append(dict(system=sys_i, chain=chain_i, bones=nb_c,
                                             joints=cmeta['joints']))
                 for b_i, jp in enumerate(cmeta['joints']):
-                    hair_bone_positions.append(('hair%02d_c%02d_b%d' % (sys_i, chain_i, b_i), jp))
+                    hair_bone_positions.append(('hair%02d_c%03d_b%d' % (sys_i, chain_i, b_i), jp))
                 hair_joint_base += nb_c
         ai = gb.add_accessor(inds.tobytes(), 5125, len(inds), 'SCALAR', 34963)
         prim = dict(attributes=attrs, indices=ai, material=gi, mode=4)
@@ -2687,7 +2696,7 @@ def export_glb(snap, p2c_dir, out_path, name, mirror=True, tex_flip=True,
                                         'parents': [int(p) for p in skin_data['parents']]}}
         if hair_bone_positions:
             nodes[0]['extras']['mbHair'] = {
-                'bonesPerChain': HAIR_BONES_PER_CHAIN,
+                'bonesPerChain': hair_bones,
                 'chains': hair_bones_meta,
             }
     scene_nodes = [0]
@@ -2848,6 +2857,8 @@ def _cli(argv):
     width_mm = 0.45
     smooth_edges = True
     smooth_levels = 1
+    hair_chains = HAIR_BONE_CHAINS_MAX
+    hair_bones = HAIR_BONES_PER_CHAIN
     target = None
     i = 0
     while i < len(argv):
@@ -2869,6 +2880,12 @@ def _cli(argv):
             i += 2
         elif a == '--hair-width':
             width_mm = float(argv[i + 1])
+            i += 2
+        elif a == '--hair-chains':
+            hair_chains = int(argv[i + 1])
+            i += 2
+        elif a == '--hair-bones':
+            hair_bones = int(argv[i + 1])
             i += 2
         elif a == '--no-smooth':
             smooth_edges = False
@@ -2894,7 +2911,8 @@ def _cli(argv):
         b = b[:-4]
     res = export_glb(snap, p2c, os.path.join(out_dir, b + '.glb'), b, mirror, flip,
                      density, points, width_mm,
-                     smooth_edges=smooth_edges, smooth_levels=smooth_levels, log=print)
+                     smooth_edges=smooth_edges, smooth_levels=smooth_levels, log=print,
+                     hair_chains=hair_chains, hair_bones=hair_bones)
     for n in res['notes'][:20]:
         print('TEX', n)
     for w in res['warnings'][:20]:

@@ -733,6 +733,8 @@ public sealed class LocalServer : IAsyncDisposable
                 hairDensity = new[] { 1, 40 },
                 hairPoints = new[] { 4, 96 },
                 hairWidth = new[] { 0, 5 },
+                hairChainsMax = new[] { 8, 192 },
+                hairBonesPerChain = new[] { 4, 32 },
                 maxTexSize = new[] { 256, 8192 },
                 convertIdleTimeoutSec = new[] { 10, 3600 },
                 convertMaxTimeoutSec = new[] { 30, 7200 },
@@ -818,6 +820,12 @@ public sealed class LocalServer : IAsyncDisposable
                     break;
                 case "hairWidth":
                     target.HairWidth = RequireDouble(v, "hairWidth", 0, 5);
+                    break;
+                case "hairChainsMax":
+                    target.HairChainsMax = RequireInt(v, "hairChainsMax", 8, 192);
+                    break;
+                case "hairBonesPerChain":
+                    target.HairBonesPerChain = RequireInt(v, "hairBonesPerChain", 4, 32);
                     break;
                 case "maxTexSize":
                     target.MaxTexSize = RequireInt(v, "maxTexSize", 256, 8192);

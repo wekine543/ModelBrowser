@@ -1402,7 +1402,8 @@
       var fields = {};
       var defaults = {
         setPythonPath: '', setBrowserPath: '', setDataDir: '',
-        setHairDensity: 10, setHairPoints: 48, setHairWidth: 0, setMaxTexSize: 2048,
+        setHairDensity: 10, setHairPoints: 48, setHairWidth: 0,
+        setHairChainsMax: 48, setHairBonesPerChain: 12, setMaxTexSize: 2048,
         setIdleTimeout: 300, setMaxTimeout: 900, setMirrorX: true, setTexFlip: true, setSmoothEdges: true
       };
       function num(id, value, attrs) {
@@ -1443,6 +1444,8 @@
         grid.appendChild(settingField('头发细分密度（每根引导发束的发丝数，1～40）', num('setHairDensity', s.hairDensity, { min: 1, max: 40, step: 1 })));
         grid.appendChild(settingField('发丝采样点数（4～96，越大越顺滑）', num('setHairPoints', s.hairPoints, { min: 4, max: 96, step: 1 })));
         grid.appendChild(settingField('发丝宽度 mm（0 = 自动）', num('setHairWidth', s.hairWidth, { min: 0, max: 5, step: 0.05 })));
+        grid.appendChild(settingField('每簇头发骨骼数（4～32，越大弯曲越细腻；重新导入模型后生效）', num('setHairBonesPerChain', s.hairBonesPerChain, { min: 4, max: 32, step: 1 })));
+        grid.appendChild(settingField('头发最多骨链数（8～192，越大相邻发束越独立；重新导入模型后生效）', num('setHairChainsMax', s.hairChainsMax, { min: 8, max: 192, step: 1 })));
         grid.appendChild(settingField('贴图最大边长（像素，256～8192，越小越省显存）', num('setMaxTexSize', s.maxTexSize, { min: 256, max: 8192, step: 256 })));
         var smoothWrap = document.createElement('div');
         smoothWrap.className = 'set-field';
@@ -1610,6 +1613,8 @@
                 hairDensity: parseInt(fields.setHairDensity.value, 10),
                 hairPoints: parseInt(fields.setHairPoints.value, 10),
                 hairWidth: parseFloat(fields.setHairWidth.value),
+                hairChainsMax: parseInt(fields.setHairChainsMax.value, 10),
+                hairBonesPerChain: parseInt(fields.setHairBonesPerChain.value, 10),
                 maxTexSize: parseInt(fields.setMaxTexSize.value, 10),
                 smoothEdges: fields.setSmoothEdges.checked,
                 mirrorX: fields.setMirrorX.checked,
@@ -1620,8 +1625,9 @@
                   ? String(fields.setBgColor.value || '').toLowerCase() : ''
               };
               if (isNaN(payload.hairDensity) || isNaN(payload.hairPoints) || isNaN(payload.maxTexSize) ||
+                  isNaN(payload.hairChainsMax) || isNaN(payload.hairBonesPerChain) ||
                   isNaN(payload.convertIdleTimeoutSec) || isNaN(payload.convertMaxTimeoutSec)) {
-                setModalError('请填写有效的整数（头发密度 / 采样点数 / 贴图边长 / 超时秒数）');
+                setModalError('请填写有效的整数（头发密度 / 采样点数 / 骨骼数 / 骨链数 / 贴图边长 / 超时秒数）');
                 return;
               }
               if (isNaN(payload.hairWidth)) payload.hairWidth = 0;

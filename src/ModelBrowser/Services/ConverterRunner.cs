@@ -65,6 +65,10 @@ public static class ConverterRunner
         psi.ArgumentList.Add(settings.HairDensity.ToString());
         psi.ArgumentList.Add("--hair-points");
         psi.ArgumentList.Add(settings.HairPoints.ToString());
+        psi.ArgumentList.Add("--hair-chains");
+        psi.ArgumentList.Add(settings.HairChainsMax.ToString());
+        psi.ArgumentList.Add("--hair-bones");
+        psi.ArgumentList.Add(settings.HairBonesPerChain.ToString());
         if (settings.HairWidth > 0)
         {
             psi.ArgumentList.Add("--hair-width");
