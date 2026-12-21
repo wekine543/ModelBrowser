@@ -1293,22 +1293,20 @@
       var ch = hs.chains[ci];
       var n = ch.rest.length;
       if (n < 2) continue;
-      // Styled short locks (bangs / side locks / curls) are bent and shaped
-      // by their own stiffness: unlike long hanging locks they must not be
-      // treated as loose ropes that fold onto the face. They always keep a
-      // shape-memory floor, get much weaker gravity and stronger internal
-      // friction, so they follow the head with a lively inertial sway while
-      // preserving the authored style. Stiffness sliders still raise/lower
-      // them above that floor (0 = floor, 100% = fully rigid).
-      var styled = !ch.hang;
+      // Only true styled short locks from the secondary hair systems
+      // (system 1/2 bangs / side locks / curls, excluding the <5 cm fuzz that
+      // is already locked to the head below) keep a shape-memory floor, weak
+      // gravity and stronger internal friction. MAIN hair (system 0) is ALWAYS
+      // a free hanging chain: a previous geometric heuristic (chain length /
+      // verticality / depth behind the head) misclassified ~2/3 of the main
+      // long chains as "styled", silently forcing 55% shape memory and 10%
+      // gravity even with every stiffness slider at 0, which left them stuck
+      // and lifted around the shoulders whenever a shoulder collider pushed
+      // them out. Stiffness sliders alone now decide how much shape memory a
+      // main lock has: 0 = no drive at all (fully loose, gravity 1x).
+      var styled = ch.system !== 0 && !ch.hang;
       var gChain = styled ? 0.10 : 1.0;
-      // Very short locks (bangs) hold their style more firmly than medium
-      // side locks but still sway with inertia.
-      // All simulated locks keep a small baseline shape stiffness (Cosserat
-      // rod-like bending rigidity); without any bending resistance a chain
-      // balanced on a shoulder/collider snaps between left/right sides as the
-      // root moves a few millimetres, reading as constant flicker.
-      var kFloor = styled ? (ch.totalLen < 0.16 ? 0.72 : 0.55) : 0.12;
+      var kFloor = styled ? (ch.totalLen < 0.16 ? 0.72 : 0.55) : 0;
       var kIntChain = styled ? Math.min(0.6, kInt * 1.6 + 0.08) : kInt;
       var gAccC = gAcc * gChain;
       var cur = ch.cur, prev = ch.prev, seg = ch.seg, push = ch.push, vel = ch.vel;
@@ -1363,8 +1361,16 @@
         }
       }
       // --- 2b. bending stiffness (Cosserat-rod-like curvature constraint) ---
-      var bendA = 1 - Math.exp(-HAIR_BEND_RATE * h);
-      hairSolveBending(ch, qd, bendA);
+      // Driven by the same stiffness sliders: with root/mid/tip at 0 the
+      // bending memory is off as well, so a loose lock can actually drape
+      // freely over the shoulder and hang down instead of springing back to
+      // its authored curvature. Styled short locks keep full bending memory.
+      var bendK = styled ? 1 : Math.max(pRoot, pMid, pTip);
+      bendK = Math.max(0, Math.min(1, bendK));
+      if (bendK > 1e-4) {
+        var bendA = 1 - Math.exp(-HAIR_BEND_RATE * bendK * h);
+        hairSolveBending(ch, qd, bendA);
+      }
       // --- 3. constraints: body colliders + exact segment lengths -----------
       for (var it = 0; it < 3; it++) {
         for (var j3 = 1; j3 < n; j3++) {
