@@ -468,6 +468,22 @@
     }
     return lm;
   }
+  // Joint-drive strength for this substep. For 0..80% it is the usual
+  // exponential spring (1 - exp(-RATE*k*h)). Above 80% the remaining
+  // compliance is smoothly driven to zero with a double smoothstep, so the
+  // approach to full rigidity is continuous: 95% is already very stiff and
+  // 99% is practically rigid (tiny residual), instead of jumping abruptly
+  // between 99% (soft spring) and 100% (hard lock).
+  function hairDriveAlpha(k, h) {
+    if (k <= 0) return 0;
+    var base = 1 - Math.exp(-HAIR_ANG_RATE * k * h);
+    if (k <= 0.8) return base;
+    var t = (k - 0.8) / 0.2;
+    if (t > 1) t = 1;
+    var e = t * t * (3 - 2 * t);
+    var e2 = e * e * (3 - 2 * e);
+    return 1 - (1 - base) * (1 - e2);
+  }
   function hairCurveFmt(v) {
     v = Math.round(v * 10) / 10;
     return (Math.abs(v - Math.round(v)) < 1e-6) ? String(Math.round(v)) : v.toFixed(1);
@@ -1578,7 +1594,7 @@
         var sk = ch.skProf[j2];
         var kRest = Math.min(1, Math.max(kFloor, sk * driveScale));
         if (kRest > 1e-4) {
-          var alpha = 1 - Math.exp(-HAIR_ANG_RATE * kRest * h);
+          var alpha = hairDriveAlpha(kRest, h);
           cur[j2].lerp(_hv2, alpha);
         }
       }
