@@ -354,6 +354,9 @@
   var HAIR_MAX_STEP = 0.12;    // max particle displacement per substep (m)
   var HAIR_CONTACT_MU = 0.55;  // Coulomb friction between hair and body/clothes
   var HAIR_BEND_RATE = 32;     // Cosserat-rod-like curvature stiffness rate (1/s)
+  var HAIR_BEND_BASE = 0.06;   // weak permanent bending memory (keeps free locks from ringing/knotting)
+  var HAIR_KINK_ANGLE = 0.55;  // local bend angle (rad) above which a sharp kink is resisted
+  var HAIR_KINK_RANGE = 0.45;  // extra angle (rad) to reach full anti-kink strength
   var HAIR_DEFAULTS = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0 };
   var hairCfg = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0 };
   // Slider upper bounds are not fixed: each slider has an x2 button that
@@ -395,6 +398,7 @@
   var _hv5 = new THREE.Vector3();
   var _hc1 = new THREE.Vector3();
   var _hSdfPush = new THREE.Vector3();
+  var _hPre = new THREE.Vector3();
   var _hq1 = new THREE.Quaternion();
   var _hq2 = new THREE.Quaternion();
   var _hqW = new THREE.Quaternion();
@@ -681,11 +685,16 @@
     return true;
   }
 
-  // Body colliders riding on the skeleton. Torso / shoulder / hip hulls are
-  // fitted to the model's real clothed body meshes (material names Shoulders /
-  // Torso / Hips) so hair is not shoved away from a slim body by an oversized
-  // generic capsule; headings and arms stay fixed capsules. A small 12 mm skin
-  // margin keeps ribbons from clipping into the body when they rest on it.
+  // Body colliders riding on the skeleton. Only the Torso cloth (whose skin
+  // weights are dominated by `chest`) is baked into a voxel SDF anchored to
+  // the chest bone. The Shoulders mesh is skinned ~96% to the collar/shoulder
+  // bones (lCollar/rCollar/lShldr/rShldr) and the Hips mesh to pelvis/thighs/
+  // abdomen, so baking them into a chest-/hip-rigid SDF left an invisible
+  // wall behind whenever the arms or legs moved: hair was shoved sideways
+  // above the shoulder instead of sliding down it. Shoulder/sleeve/arm
+  // collisions now follow the real arm bones (collar->shoulder->elbow->hand
+  // capsules) and hips use a capsule, like the head uses an ellipsoid. A
+  // small skin margin keeps ribbons from clipping into the body at rest.
   function buildHairColliders(root, bones) {
     var cols = [], animBones = [];
     var head = bones.head, chest = bones.chest, hip = bones.hip;
@@ -717,20 +726,19 @@
       var mid = (bones.lShldr.restP.x + bones.rShldr.restP.x) * 0.5;
       cx = chest ? (mid + chest.restP.x) * 0.5 : mid;
     }
-    // Fit the torso/shoulders/hips against the real clothed body mesh as a
-    // voxel signed-distance field (anchored to chest / hip bones). Hair wraps
-    // around the true shoulder/chest silhouette instead of a fat capsule.
+    // Bake ONLY the Torso cloth (predominantly chest-weighted) into a
+    // chest-anchored SDF. Shoulders and Hips are excluded: they are skinned
+    // to arm / leg / collar bones and must move with those bones.
     var fit = { clouds: [] };
     try {
-      var upTris = [], lowTris = [];
+      var torsoDirTris = [];
       root.traverse(function (o) {
         if (!o.isMesh || !o.geometry || !o.material) return;
         if (o.userData && (o.userData.__mbOverlay || o.userData.__mbHair)) return;
         var mats = Array.isArray(o.material) ? o.material : [o.material];
         var mname = '';
         for (var mi = 0; mi < mats.length; mi++) mname += ' ' + ((mats[mi] && mats[mi].name) || '');
-        var isHips = /hips/i.test(mname);
-        if (!isHips && !/shoulder/i.test(mname) && !/torso/i.test(mname)) return;
+        if (!/torso/i.test(mname) || /shoulder|hips/i.test(mname)) return;
         var pos = o.geometry.attributes && o.geometry.attributes.position;
         if (!pos || !pos.count) return;
         var idx = o.geometry.index;
@@ -740,7 +748,6 @@
         var mw = o.matrixWorld;
         var ident = mw && mw.elements[0] === 1 && mw.elements[5] === 1 && mw.elements[10] === 1 &&
           mw.elements[12] === 0 && mw.elements[13] === 0 && mw.elements[14] === 0;
-        var out = isHips ? lowTris : upTris;
         for (var t = 0; t < triN; t++) {
           for (var k3 = 0; k3 < 3; k3++) {
             var vi = idx ? idx.getX(t * 3 + k3) : (t * 3 + k3);
@@ -749,64 +756,54 @@
               _hv1.set(vx, vy, vz).applyMatrix4(mw);
               vx = _hv1.x; vy = _hv1.y; vz = _hv1.z;
             }
-            out.push(vx, vy, vz);
+            torsoDirTris.push(vx, vy, vz);
           }
         }
       });
       var sdfCell = 0.012 * scale, sdfPad = 0.05 * scale;
-      if (chest && upTris.length >= 900) {
-        var gUp = buildBodySdf(upTris, sdfCell, sdfPad);
-        if (gUp) {
+      if (chest && torsoDirTris.length >= 900) {
+        var gTorso = buildBodySdf(torsoDirTris, sdfCell, sdfPad);
+        if (gTorso) {
           addAnim(chest);
-          fit.clouds.push({ kind: 3, a: chest, grid: gUp, margin: 0.004 * scale });
-        }
-      }
-      if (hip && lowTris.length >= 900) {
-        var gLow = buildBodySdf(lowTris, sdfCell, sdfPad);
-        if (gLow) {
-          addAnim(hip);
-          fit.clouds.push({ kind: 3, a: hip, grid: gLow, margin: 0.004 * scale });
+          fit.clouds.push({ kind: 3, a: chest, grid: gTorso, margin: 0.004 * scale });
         }
       }
     } catch (e) { fit.clouds = []; }
     addEllipsoid(head,
       new THREE.Vector3(hp.x, hp.y + 0.058 * scale, hp.z + 0.004 * scale),
       0.099 * scale, 0.105 * scale, 0.095 * scale);
-    if (!fit.clouds.length) {
-      // Fallback when the body meshes are unavailable: generic capsules.
-      if (chest) {
-        addCapsule(chest,
-          new THREE.Vector3(cx, chest.restP.y - 0.056 * scale, chest.restP.z + 0.029 * scale),
-          chest,
-          new THREE.Vector3(cx, chest.restP.y + 0.139 * scale, chest.restP.z + 0.029 * scale),
-          0.148 * scale);
-        if (bones.lShldr && bones.rShldr) {
-          var cyf = chest.restP.y + 0.156 * scale;
-          addCapsule(chest,
-            new THREE.Vector3(bones.rShldr.restP.x, cyf, chest.restP.z - 0.011 * scale),
-            chest,
-            new THREE.Vector3(bones.lShldr.restP.x, cyf, chest.restP.z - 0.011 * scale),
-            0.133 * scale);
-        }
-      }
-      if (hip) {
-        if (chest) {
-          addCapsule(hip,
-            new THREE.Vector3(cx, hip.restP.y - 0.014 * scale, chest.restP.z + 0.029 * scale),
-            chest,
-            new THREE.Vector3(cx, chest.restP.y - 0.036 * scale, chest.restP.z + 0.029 * scale),
-            0.12 * scale);
-        }
-        addCapsule(hip,
-          new THREE.Vector3(cx, hip.restP.y - 0.079 * scale, hip.restP.z - 0.017 * scale),
-          hip,
-          new THREE.Vector3(cx, hip.restP.y + 0.026 * scale, hip.restP.z + 0.003 * scale),
-          0.15 * scale);
-      }
+    if (!fit.clouds.length && chest) {
+      // Fallback when the Torso mesh is unavailable: generic chest capsule.
+      addCapsule(chest,
+        new THREE.Vector3(cx, chest.restP.y - 0.056 * scale, chest.restP.z + 0.029 * scale),
+        chest,
+        new THREE.Vector3(cx, chest.restP.y + 0.139 * scale, chest.restP.z + 0.029 * scale),
+        0.148 * scale);
     }
+    if (hip) {
+      if (chest) {
+        addCapsule(hip,
+          new THREE.Vector3(cx, hip.restP.y - 0.014 * scale, chest.restP.z + 0.029 * scale),
+          chest,
+          new THREE.Vector3(cx, chest.restP.y - 0.036 * scale, chest.restP.z + 0.029 * scale),
+          0.12 * scale);
+      }
+      addCapsule(hip,
+        new THREE.Vector3(cx, hip.restP.y - 0.079 * scale, hip.restP.z - 0.017 * scale),
+        hip,
+        new THREE.Vector3(cx, hip.restP.y + 0.026 * scale, hip.restP.z + 0.003 * scale),
+        0.15 * scale);
+    }
+    // Shoulder / sleeve / arm volumes follow the real arm bones. Radii are
+    // fitted to the Shoulders cloth mesh (distance p50~4.6cm, p90~5.6cm,
+    // max~7cm from the shoulder->elbow line). Collar->shoulder capsules cover
+    // the trapezius / sleeve top that used to be wrongly baked into the
+    // chest-rigid SDF.
     function armCapsule(a, b, r) {
       if (bones[a] && bones[b]) addCapsule(bones[a], bones[a].restP.clone(), bones[b], bones[b].restP.clone(), r * scale);
     }
+    armCapsule('lCollar', 'lShldr', 0.050);
+    armCapsule('rCollar', 'rShldr', 0.050);
     armCapsule('lShldr', 'lForeArm', 0.058);
     armCapsule('rShldr', 'rForeArm', 0.058);
     armCapsule('lForeArm', 'lHand', 0.048);
@@ -912,11 +909,14 @@
 
   // Cosserat-rod-like bending stiffness: project the curvature vector
   // (t[i] - t[i-1]) of every interior joint toward the rest curvature
-  // rotated with the head, using a mass-weighted 3x3 linear solve. This
-  // small bending rigidity gives the chain a snap-through barrier so a lock
-  // balanced on a shoulder/collider no longer flips between left and right
-  // sides when the root moves a few millimetres (visible as flicker).
-  function hairSolveBending(ch, qd, alpha) {
+  // rotated with the head, using a mass-weighted 3x3 linear solve.
+  // baseA is the weak permanent bending memory of a free lock (prevents
+  // zero-energy rings/knots after collisions); kinkA is applied with weight
+  // growing from 0 to 1 as the local bend angle crosses minAng..minAng+0.45,
+  // giving hair a minimum bend radius so a lock cannot fold flat onto a
+  // shoulder edge and stay there. Pass minAng = 0 for full shape memory
+  // (styled short locks keep the old behaviour).
+  function hairSolveBending(ch, qd, baseA, kinkA, minAng) {
     var n = ch.rest.length;
     if (n < 3) return;
     var cur = ch.cur, seg = ch.seg;
@@ -936,6 +936,12 @@
       if (cx * cx + cy * cy + cz * cz < 1e-12) continue;
       var w1 = i - 1 === 0 ? 0 : 1, w2 = 1, w3 = 1;
       var c12 = t1x * t2x + t1y * t2y + t1z * t2z;
+      var aUse = kinkA;
+      if (minAng > 0) {
+        var ang = Math.acos(Math.max(-1, Math.min(1, c12)));
+        if (ang <= minAng) aUse = baseA;
+        else aUse = baseA + (kinkA - baseA) * Math.min(1, (ang - minAng) / HAIR_KINK_RANGE);
+      }
       var k1 = (w1 + w2) / (l1 * l1);
       var k2 = (w3 + w2) / (l2 * l2);
       var kA = w2 / (l1 * l2);
@@ -968,9 +974,9 @@
       var d2 = t2x * lamx + t2y * lamy + t2z * lamz;
       var vx = (lamx - t1x * d1) / l1, vy = (lamy - t1y * d1) / l1, vz = (lamz - t1z * d1) / l1;
       var ux = (lamx - t2x * d2) / l2, uy = (lamy - t2y * d2) / l2, uz = (lamz - t2z * d2) / l2;
-      p1.x += w1 * vx * alpha; p1.y += w1 * vy * alpha; p1.z += w1 * vz * alpha;
-      p2.x -= w2 * (ux + vx) * alpha; p2.y -= w2 * (uy + vy) * alpha; p2.z -= w2 * (uz + vz) * alpha;
-      p3.x += w3 * ux * alpha; p3.y += w3 * uy * alpha; p3.z += w3 * uz * alpha;
+      p1.x += w1 * vx * aUse; p1.y += w1 * vy * aUse; p1.z += w1 * vz * aUse;
+      p2.x -= w2 * (ux + vx) * aUse; p2.y -= w2 * (uy + vy) * aUse; p2.z -= w2 * (uz + vz) * aUse;
+      p3.x += w3 * ux * aUse; p3.y += w3 * uy * aUse; p3.z += w3 * uz * aUse;
     }
   }
 
@@ -1075,7 +1081,7 @@
     } catch (e) { mbHair = null; }
     if (!mbHair || !Array.isArray(mbHair.chains) || !mbHair.chains.length) return;
     var boneRecs = {};
-    var boneNames = ['head', 'chest', 'hip', 'neck', 'lShldr', 'rShldr', 'lForeArm', 'rForeArm', 'lHand', 'rHand'];
+    var boneNames = ['head', 'chest', 'hip', 'neck', 'lCollar', 'rCollar', 'lShldr', 'rShldr', 'lForeArm', 'rForeArm', 'lHand', 'rHand'];
     for (var bi = 0; bi < boneNames.length; bi++) {
       var bo = model.getObjectByName(boneNames[bi]);
       if (bo) boneRecs[boneNames[bi]] = hairBoneRecord(bo);
@@ -1134,6 +1140,7 @@
         prev: rest.map(function (v) { return v.clone(); }),
         push: rest.map(function () { return new THREE.Vector3(); }),
         vel: rest.map(function () { return new THREE.Vector3(); }),
+        cnorm: rest.map(function () { return new THREE.Vector3(); }),
         skNx: new Float64Array(Math.max(1, rest.length - 1)),
         skNy: new Float64Array(Math.max(1, rest.length - 1)),
         skNz: new Float64Array(Math.max(1, rest.length - 1)),
@@ -1334,6 +1341,7 @@
         cur[j].add(_hv1);
         vel[j].copy(_hv1);
         push[j].set(0, 0, 0);
+        ch.cnorm[j].set(0, 0, 0);
       }
       // internal friction: pull each joint's velocity toward its parent's
       // (walk backwards so the parent's pre-damping displacement is intact)
@@ -1361,15 +1369,18 @@
         }
       }
       // --- 2b. bending stiffness (Cosserat-rod-like curvature constraint) ---
-      // Driven by the same stiffness sliders: with root/mid/tip at 0 the
-      // bending memory is off as well, so a loose lock can actually drape
-      // freely over the shoulder and hang down instead of springing back to
-      // its authored curvature. Styled short locks keep full bending memory.
-      var bendK = styled ? 1 : Math.max(pRoot, pMid, pTip);
-      bendK = Math.max(0, Math.min(1, bendK));
-      if (bendK > 1e-4) {
-        var bendA = 1 - Math.exp(-HAIR_BEND_RATE * bendK * h);
-        hairSolveBending(ch, qd, bendA);
+      // The stiffness sliders only control shape memory toward the authored
+      // pose; they must NOT turn a hair lock into a zero-bending rope, which
+      // turns into rings/knots as soon as a shoulder pushes it and never
+      // hangs down again. Main locks keep a weak permanent bending memory
+      // (base) plus a strong anti-kink response above HAIR_KINK_ANGLE, so
+      // smooth draping over a shoulder is free but sharp folds are resisted.
+      var bendFull = 1 - Math.exp(-HAIR_BEND_RATE * h);
+      if (styled) {
+        hairSolveBending(ch, qd, bendFull, bendFull, 0);
+      } else {
+        var bendBase = 1 - Math.exp(-HAIR_BEND_RATE * HAIR_BEND_BASE * h);
+        hairSolveBending(ch, qd, bendBase, bendFull, HAIR_KINK_ANGLE);
       }
       // --- 3. constraints: body colliders + exact segment lengths -----------
       for (var it = 0; it < 3; it++) {
@@ -1380,11 +1391,17 @@
         }
         hairSolveLengths(ch);
       }
-      // final collision pass so no joint ends the step inside the body
+      // final collision pass so no joint ends the step inside the body.
+      // Record the actual last push direction per joint as the contact
+      // normal: the accumulated `push` is a sum over SHAKE/collision
+      // iterations and can point almost sideways, which made friction and
+      // restitution act along a wrong normal and glue locks to the shoulder.
       for (var j4 = 1; j4 < n; j4++) {
+        _hPre.copy(cur[j4]);
         _hc1.set(0, 0, 0);
         hairCollidePoint(cur[j4], hs, ch, j4, _hc1);
         push[j4].add(_hc1);
+        ch.cnorm[j4].copy(cur[j4]).sub(_hPre);
       }
       // --- 4. contact velocity: inelastic normal response + Coulomb friction -
       // A joint that touched the body this substep gets its outward rebound
@@ -1395,7 +1412,9 @@
       for (var j5 = 1; j5 < n; j5++) {
         var pl = push[j5].length();
         if (pl <= 1e-7) continue;
-        _hv1.copy(push[j5]).multiplyScalar(1 / pl);          // outward normal
+        var cn = ch.cnorm[j5].length();
+        if (cn > 1e-9) _hv1.copy(ch.cnorm[j5]).multiplyScalar(1 / cn);  // real contact normal
+        else _hv1.copy(push[j5]).multiplyScalar(1 / pl);                // fallback
         _hv2.copy(cur[j5]).sub(prev[j5]);                     // implicit velocity * h
         var dn = _hv2.dot(_hv1);
         _hv3.copy(_hv2).addScaledVector(_hv1, -dn);           // tangential part
