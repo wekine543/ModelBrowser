@@ -346,9 +346,11 @@
   var HAIR_HANG_INIT_DOWN = 0.55;
   var HAIR_ROOT_INIT_SEGS = 2;
   var HAIR_AIR_DRAG = 1.4;
-  var HAIR_STIFF_MAX = 0.3;
-  var HAIR_STIFF_BASE = 38;
-  var HAIR_CONSTRAINT_FEEDBACK = 0.92;
+  // XPBD-style solver: a few constraint iterations per fixed 1/120 s substep,
+  // velocities derived from position changes (so constraints can only remove
+  // energy) and a hard speed clamp.
+  var HAIR_PBD_ITERS = 6;
+  var HAIR_MAX_SPEED = 6.0;
   var HAIR_DEFAULTS = { gravity: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
   var hairCfg = { gravity: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
   var _hv1 = new THREE.Vector3();
@@ -750,8 +752,10 @@
         bones: chBones, rest: rest,
         cur: rest.map(function (v) { return v.clone(); }),
         prev: rest.map(function (v) { return v.clone(); }),
-        integ: rest.map(function (v) { return v.clone(); }),
-        colPush: rest.map(function (v) { return v.clone(); }),
+        xOld: rest.map(function (v) { return v.clone(); }),
+        vel: rest.map(function () { return new THREE.Vector3(); }),
+        hitN: rest.map(function () { return new THREE.Vector3(); }),
+        hit: new Uint8Array(rest.length),
         seg: seg, hang: hang, system: sysIdx, reff: null
       });
     }
@@ -862,7 +866,12 @@
         }
       }
       hairProjectChain(hs, ch);
-      for (j = 0; j < n; j++) ch.prev[j].copy(ch.cur[j]);
+      for (j = 0; j < n; j++) {
+        ch.prev[j].copy(ch.cur[j]);
+        ch.xOld[j].copy(ch.cur[j]);
+        ch.vel[j].set(0, 0, 0);
+        ch.hit[j] = 0;
+      }
     }
     writeHairBones();
   }
@@ -881,7 +890,7 @@
     var pRoot = hairCfg.root * 0.01;
     var pMid = hairCfg.mid * 0.01;
     var pTip = hairCfg.tip * 0.01;
-    var stiffBase = HAIR_STIFF_BASE * hs.scale;
+    var bounceH = Math.max(0, Math.min(1, hairCfg.collide * 0.01));
     // Styled locks (bangs / face locks) keep their rest shape and trail the
     // head through an underdamped angular spring + translation lag, so they
     // swing noticeably on fast head turns, overshoot a little and settle.
@@ -947,65 +956,101 @@
         for (jr = 0; jr < n; jr++) ch.prev[jr].copy(ch.cur[jr]);
         continue;
       }
-      // --- SpringBone-style sequential chain (root -> tip) ----------------
-      // Each joint integrates inertia (linear + quadratic air drag) +
-      // gravity + a directional stiffness pull toward its rest direction, is
-      // pushed out of body colliders, then re-projected to its segment length
-      // from the already-solved parent joint. Solving strictly root -> tip
-      // means a contact at the tip bends only the lower part of the lock and
-      // never pushes the root or the upper hair around.
-      ch.prev[0].copy(ch.cur[0]);
+      // --- XPBD particle chain (Magica-Cloth style soft constraints) ------
+      // 1) predict: integrate previous velocity with linear + quadratic drag,
+      //    gravity; root follows the head.
+      // 2) project constraints iteratively: symmetric segment length, soft
+      //    rest-direction stiffness (root/mid/tip sliders), body collisions.
+      // 3) recover velocity strictly from the position change, remove the
+      //    collision push normal (scaled by the bounce slider) and clamp the
+      //    speed. Constraints can only remove velocity and every frame starts
+      //    from real positions, so there is no way for a long chain to pump
+      //    energy or explode.
+      var n = ch.rest.length;
       _hv2.copy(ch.rest[0]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
       ch.cur[0].copy(_hv2);
-      var colOn = true;
-      var bounceH = hairCfg.collide * 0.01;
-      var absorb = 1 - bounceH;
       for (var j = 1; j < n; j++) {
-        _hv1.copy(ch.cur[j]).sub(ch.prev[j]);
-        var spd = _hv1.length();
-        if (spd > 1e-6) _hv1.multiplyScalar(1 / (1 + air * spd * h));
-        _hv1.multiplyScalar(damp);
-        ch.prev[j].copy(ch.cur[j]);
-        var u = n > 2 ? (j - 1) / (n - 2) : 0;
-        var spj = u <= 0.5
-          ? pRoot + (pMid - pRoot) * (u * 2)
-          : pMid + (pTip - pMid) * ((u - 0.5) * 2);
-        _hv3.copy(ch.seg[j - 1].tdir).multiplyScalar(spj * stiffBase);
-        _hv4.set(0, -grav, 0).add(_hv3).multiplyScalar(dt2);
-        _hv1.add(_hv4);
-        _hv1.add(ch.cur[j]);
-        ch.integ[j].copy(_hv1);
-        if (colOn) {
-          hairCollidePoint(_hv1, hs, ch, j);
-          // absorb collision push from velocity (0 = no bounce, 1 = full)
-          _hv5.copy(_hv1).sub(ch.integ[j]).multiplyScalar(absorb);
-          ch.prev[j].add(_hv5);
-        }
-        // segment length constraint from the solved parent joint
-        _hv2.copy(_hv1).sub(ch.cur[j - 1]);
-        var dl = _hv2.length();
-        if (dl > 1e-9) _hv2.multiplyScalar(1 / dl);
-        else _hv2.copy(ch.seg[j - 1].tdir);
-        ch.cur[j].copy(ch.cur[j - 1]).addScaledVector(_hv2, ch.seg[j - 1].len);
-        if (colOn) {
-          // Alternating collision + length projection: a collision push can
-          // pull the joint back inside along the segment, so relax the pair a
-          // few times and finish with the collision (no visible penetration).
-          for (var itc = 0; itc < 2; itc++) {
-            hairCollidePoint(ch.cur[j], hs, ch, j);
-            _hv2.copy(ch.cur[j]).sub(ch.cur[j - 1]);
-            var dlc = _hv2.length();
-            if (dlc > 1e-9) _hv2.multiplyScalar(1 / dlc);
-            else _hv2.copy(ch.seg[j - 1].tdir);
-            ch.cur[j].copy(ch.cur[j - 1]).addScaledVector(_hv2, ch.seg[j - 1].len);
+        var v0 = ch.vel[j];
+        v0.multiplyScalar(damp);
+        var sp0 = v0.length();
+        if (sp0 > 1e-6) v0.multiplyScalar(1 / (1 + air * sp0 * h));
+        v0.y -= grav * h;
+        ch.xOld[j].copy(ch.cur[j]);
+        ch.cur[j].addScaledVector(v0, h);
+        ch.hit[j] = 0;
+      }
+      var it, jj;
+      for (it = 0; it < HAIR_PBD_ITERS; it++) {
+        // segment length: symmetric split, root pinned
+        for (jj = 1; jj < n; jj++) {
+          _hv1.copy(ch.cur[jj]).sub(ch.cur[jj - 1]);
+          var dl = _hv1.length();
+          if (dl < 1e-9) { _hv1.copy(ch.seg[jj - 1].tdir); dl = 1e-9; }
+          var corr = (dl - ch.seg[jj - 1].len) / dl;
+          if (jj === 1) {
+            ch.cur[1].addScaledVector(_hv1, -corr);
+          } else {
+            _hv1.multiplyScalar(corr * 0.5);
+            ch.cur[jj].sub(_hv1);
+            ch.cur[jj - 1].add(_hv1);
           }
-          hairCollidePoint(ch.cur[j], hs, ch, j);
         }
-        // Absorb most of the length-constraint correction from the velocity;
-        // without this the one-sided root -> tip projection pumps energy into
-        // long multi-segment chains and they whip / explode.
-        _hv5.copy(ch.cur[j]).sub(_hv1).multiplyScalar(HAIR_CONSTRAINT_FEEDBACK);
-        ch.prev[j].add(_hv5);
+        // soft rest-direction stiffness (rest shape rotated with the head)
+        if (pRoot > 1e-4 || pMid > 1e-4 || pTip > 1e-4) {
+          for (jj = 1; jj < n; jj++) {
+            var uu = n > 2 ? (jj - 1) / (n - 2) : 0;
+            var sk = uu <= 0.5
+              ? pRoot + (pMid - pRoot) * (uu * 2)
+              : pMid + (pTip - pMid) * ((uu - 0.5) * 2);
+            if (sk <= 1e-4) continue;
+            _hv1.copy(ch.cur[jj]).sub(ch.cur[jj - 1]);
+            var l1 = _hv1.length();
+            if (l1 < 1e-9) continue;
+            _hv1.multiplyScalar(1 / l1);
+            _hq1.setFromUnitVectors(_hv1, ch.seg[jj - 1].tdir);
+            _hq2.identity().slerp(_hq1, Math.min(0.6, sk * 0.28));
+            _hv3.copy(ch.cur[jj]).sub(ch.cur[jj - 1]).applyQuaternion(_hq2).add(ch.cur[jj - 1]);
+            ch.cur[jj].copy(_hv3);
+            _hv1.copy(ch.cur[jj]).sub(ch.cur[jj - 1]);
+            var l2 = _hv1.length();
+            if (l2 > 1e-9) _hv1.multiplyScalar(ch.seg[jj - 1].len / l2);
+            else _hv1.copy(ch.seg[jj - 1].tdir).multiplyScalar(ch.seg[jj - 1].len);
+            ch.cur[jj].copy(ch.cur[jj - 1]).add(_hv1);
+          }
+        }
+        // body collisions (hard position projection, final result never
+        // ends an iteration inside the body)
+        for (jj = 1; jj < n; jj++) {
+          _hc1.copy(ch.cur[jj]);
+          hairCollidePoint(ch.cur[jj], hs, ch, jj);
+          _hv1.copy(ch.cur[jj]).sub(_hc1);
+          if (_hv1.lengthSq() > 1e-12) {
+            ch.hitN[jj].copy(_hv1).normalize();
+            ch.hit[jj] = 1;
+          }
+        }
+      }
+      // velocity from actual displacement; damp collision pop + friction
+      var vMax = HAIR_MAX_SPEED * hs.scale;
+      for (jj = 1; jj < n; jj++) {
+        var v1 = ch.vel[jj];
+        v1.copy(ch.cur[jj]).sub(ch.xOld[jj]).multiplyScalar(1 / h);
+        if (ch.hit[jj]) {
+          var hn = ch.hitN[jj];
+          var vn = v1.dot(hn);
+          // outward push from the collision is absorbed by (1 - bounce)
+          if (vn > 0) v1.addScaledVector(hn, -vn * (1 - bounceH));
+          else if (vn < 0) v1.addScaledVector(hn, -vn);
+          // tangential friction on contact
+          _hv1.copy(v1).addScaledVector(hn, -v1.dot(hn));
+          v1.addScaledVector(_hv1, -0.35);
+        }
+        var sp1 = v1.length();
+        if (sp1 > vMax) v1.multiplyScalar(vMax / sp1);
+        if (!isFinite(v1.x) || !isFinite(v1.y) || !isFinite(v1.z)) {
+          v1.set(0, 0, 0);
+          ch.cur[jj].copy(ch.xOld[jj]);
+        }
       }
     }
   }
