@@ -9,12 +9,8 @@ public sealed class HairConfig
     public double Weight { get; set; } = 1.0;
     /// <summary>Air drag multiplier (0..1e9, 1 = default; viewer range is user-expandable).</summary>
     public double Air { get; set; } = 1.0;
-    /// <summary>Root / middle / tip shape stiffness in percent (0..1e9; viewer range is user-expandable).</summary>
-    public double Root { get; set; } = 12;
-    public double Mid { get; set; } = 5;
-    public double Tip { get; set; } = 0;
-    /// <summary>Stiffness curve along the lock: 5 control points at root / 25% / 50% / 75% / tip in percent (null = legacy root/mid/tip).</summary>
-    public double[]? Curve { get; set; }
+    /// <summary>Per-hair-material stiffness curves: key = hair system index ("0", "1", ...), value = 5 control points at root / 25% / 50% / 75% / tip in percent (0..100).</summary>
+    public Dictionary<string, double[]>? Curves { get; set; }
     /// <summary>Styled short-lock (bangs) swing multiplier (0..1e9, 1 = default; viewer range is user-expandable).</summary>
     public double Swing { get; set; } = 1.0;
     /// <summary>Body-collision bounce in percent (0 = absorb / drape, higher = springier; viewer range is user-expandable).</summary>
@@ -27,21 +23,26 @@ public sealed class HairConfig
     public static HairConfig Normalize(HairConfig? c)
     {
         c ??= new HairConfig();
-        double[]? curve = null;
-        if (c.Curve != null && c.Curve.Length == 5)
+        Dictionary<string, double[]>? curves = null;
+        if (c.Curves != null && c.Curves.Count > 0)
         {
-            curve = new double[5];
-            for (int i = 0; i < 5; i++) curve[i] = Clamp(c.Curve[i], 0, 1e9, 0);
+            curves = new Dictionary<string, double[]>();
+            foreach (var kv in c.Curves)
+            {
+                if (!int.TryParse(kv.Key, out int sysIdx) || sysIdx < 0) continue;
+                if (kv.Value == null || kv.Value.Length != 5) continue;
+                var arr = new double[5];
+                for (int i = 0; i < 5; i++) arr[i] = Clamp(kv.Value[i], 0, 100, 0);
+                curves[sysIdx.ToString()] = arr;
+            }
+            if (curves.Count == 0) curves = null;
         }
         return new HairConfig
         {
             Gravity = Clamp(c.Gravity, 0, 1e9, 1.0),
             Weight = Clamp(c.Weight, 0.1, 1e9, 1.0),
             Air = Clamp(c.Air, 0, 1e9, 1.0),
-            Root = curve != null ? curve[0] : Clamp(c.Root, 0, 1e9, 12),
-            Mid = curve != null ? curve[2] : Clamp(c.Mid, 0, 1e9, 5),
-            Tip = curve != null ? curve[4] : Clamp(c.Tip, 0, 1e9, 0),
-            Curve = curve,
+            Curves = curves,
             Swing = Clamp(c.Swing, 0, 1e9, 1.0),
             Collide = Clamp(c.Collide, 0, 1e9, 0),
             HeadRadius = Clamp(c.HeadRadius, 0.2, 1e9, 1.0),

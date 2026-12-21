@@ -357,18 +357,19 @@
   var HAIR_BEND_BASE = 0.06;   // weak permanent bending memory (keeps free locks from ringing/knotting)
   var HAIR_KINK_ANGLE = 0.55;  // local bend angle (rad) above which a sharp kink is resisted
   var HAIR_KINK_RANGE = 0.45;  // extra angle (rad) to reach full anti-kink strength
-  // Stiffness profile along the length: 5 control points at root, 25%, 50%,
-  // 75%, tip (percent). Interpolated with a monotone cubic (PCHIP) so the
-  // curve is smooth, never overshoots, and is sampled uniformly by chain arc
-  // length. root/mid/tip are kept only for migration / compatibility.
+  // Per-hair-material stiffness profile along the length: 5 control points
+  // at root, 25%, 50%, 75%, tip (percent). Curves are stored per hair system
+  // (`hairCfg.curves["0"]`, ["1"], ...) and edited from each hair material's
+  // own "调" panel. PCHIP interpolation: smooth, never overshoots, sampled
+  // uniformly along chain arc length.
   var HAIR_CURVE_N = 5;
   var HAIR_CURVE_DEFAULT = [12, 8.5, 5, 2.5, 0];
-  var HAIR_DEFAULTS = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0, headRadius: 1.0, bodyRadius: 1.0, curve: [12, 8.5, 5, 2.5, 0] };
-  var hairCfg = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0, headRadius: 1.0, bodyRadius: 1.0, curve: [12, 8.5, 5, 2.5, 0] };
-  var hairCurveDrag = -1;
+  var HAIR_DEFAULTS = { gravity: 1.0, weight: 1.0, air: 1.0, swing: 1.0, collide: 0, headRadius: 1.0, bodyRadius: 1.0 };
+  var hairCfg = { gravity: 1.0, weight: 1.0, air: 1.0, swing: 1.0, collide: 0, headRadius: 1.0, bodyRadius: 1.0, curves: {} };
+  var hairCurveEditors = [];
   // Slider upper bounds are not fixed: each slider has an x2 button that
   // doubles its adjustable range upper bound on demand (persisted viewer-side).
-  var HAIR_SLIDER_MAX_DEF = { gravity: 3, weight: 3, air: 4, collide: 100, root: 100, mid: 100, tip: 100, swing: 2, headRadius: 2, bodyRadius: 2, curve: 100 };
+  var HAIR_SLIDER_MAX_DEF = { gravity: 3, weight: 3, air: 4, collide: 100, swing: 2, headRadius: 2, bodyRadius: 2 };
   var hairSliderMax = (function () {
     var out = {};
     var saved = null;
@@ -416,17 +417,23 @@
     return Math.max(lo, Math.min(hi, v));
   }
 
-  // Monotone cubic Hermite (PCHIP) coefficients for the 5-point stiffness
-  // curve. Values are normalised to 0..1 by the curve slider maximum.
-  function hairCurveMax() {
-    return Math.max(1, hairSliderMax.curve || 100);
+  // Stiffness curve for one hair system (lazy default).
+  function hairCurveOf(sys) {
+    var key = String(sys);
+    var arr = hairCfg.curves[key];
+    if (!Array.isArray(arr) || arr.length !== HAIR_CURVE_N) {
+      arr = HAIR_CURVE_DEFAULT.slice();
+      hairCfg.curves[key] = arr;
+    }
+    return arr;
   }
-  function hairCurvePrep() {
+
+  // Monotone cubic Hermite (PCHIP) coefficients for a 5-point stiffness
+  // curve. 100% is full rigidity.
+  function hairCurvePrep(vals) {
     var n = HAIR_CURVE_N, h = 1 / (n - 1);
     var v = [], d = [], m = [];
-    // 100% is full rigidity (the x2 range expansion only allows values above
-    // 100%, which stay clamped at full stiffness like the old sliders).
-    for (var i = 0; i < n; i++) v.push(Math.max(0, Math.min(1, hairCfg.curve[i] * 0.01)));
+    for (var i = 0; i < n; i++) v.push(Math.max(0, Math.min(1, (parseFloat(vals[i]) || 0) * 0.01)));
     for (var i2 = 0; i2 < n - 1; i2++) d.push((v[i2 + 1] - v[i2]) / h);
     m[0] = d[0]; m[n - 1] = d[n - 2];
     for (var i3 = 1; i3 < n - 1; i3++) {
@@ -488,15 +495,14 @@
     v = Math.round(v * 10) / 10;
     return (Math.abs(v - Math.round(v)) < 1e-6) ? String(Math.round(v)) : v.toFixed(1);
   }
-  function hairCurveText() {
+  function hairCurveTextFor(vals) {
     var parts = [];
-    for (var i = 0; i < HAIR_CURVE_N; i++) parts.push(hairCurveFmt(hairCfg.curve[i]));
+    for (var i = 0; i < HAIR_CURVE_N; i++) parts.push(hairCurveFmt(vals[i]));
     return parts.join(' / ') + ' %';
   }
-  function drawHairCurve() {
-    var cv = $('hpCurve');
+  function drawHairCurveCanvas(cv, vals, dragIdx) {
     if (!cv || !cv.getContext) return;
-    var cssW = cv.clientWidth || 240, cssH = cv.clientHeight || 132;
+    var cssW = cv.clientWidth || 240, cssH = cv.clientHeight || 120;
     var dpr = Math.min(2, window.devicePixelRatio || 1);
     var bw = Math.max(1, Math.round(cssW * dpr)), bh = Math.max(1, Math.round(cssH * dpr));
     if (cv.width !== bw || cv.height !== bh) { cv.width = bw; cv.height = bh; }
@@ -516,7 +522,7 @@
       var y = padT + h * gy / 4;
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + w, y); ctx.stroke();
     }
-    var prep = hairCurvePrep(), N = 72;
+    var prep = hairCurvePrep(vals), N = 72;
     ctx.beginPath();
     for (var i = 0; i <= N; i++) {
       var u = i / N, val = hairCurveEval(prep, u);
@@ -533,21 +539,101 @@
     ctx.textAlign = 'center';
     for (var k = 0; k < HAIR_CURVE_N; k++) {
       var kx = padL + w * k / 4;
-      var kv = Math.max(0, Math.min(1, hairCfg.curve[k] / hairCurveMax()));
+      var kv = Math.max(0, Math.min(1, (parseFloat(vals[k]) || 0) / 100));
       var ky = padT + h * (1 - kv);
       ctx.beginPath();
-      ctx.arc(kx, ky, hairCurveDrag === k ? 6 : 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = hairCurveDrag === k ? '#ffffff' : '#8fc0ff';
+      ctx.arc(kx, ky, dragIdx === k ? 6 : 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = dragIdx === k ? '#ffffff' : '#8fc0ff';
       ctx.fill();
       ctx.strokeStyle = '#22314d';
       ctx.lineWidth = 1.5;
       ctx.stroke();
       var lx = Math.max(16, Math.min(cssW - 16, kx));
       var ly = Math.max(11, ky - 9);
-      if (ly < 11) ly = 11;
       ctx.fillStyle = '#cfe0ff';
-      ctx.fillText(hairCurveFmt(hairCfg.curve[k]) + '%', lx, ly);
+      ctx.fillText(hairCurveFmt(vals[k]) + '%', lx, ly);
     }
+  }
+  function refreshHairCurveEditors() {
+    for (var i = 0; i < hairCurveEditors.length; i++) {
+      var ed = hairCurveEditors[i];
+      var vals = hairCurveOf(ed.sys);
+      if (ed.val) ed.val.textContent = hairCurveTextFor(vals);
+      drawHairCurveCanvas(ed.cv, vals, ed.drag);
+    }
+  }
+  // Build a 5-point stiffness curve editor block for one hair material /
+  // hair system (inserted into that material's "调" panel).
+  function createHairCurveBlock(sys) {
+    var wrap = document.createElement('div');
+    wrap.className = 'mp-curve';
+    var head = document.createElement('div');
+    head.className = 'mp-curve-head';
+    var lb = document.createElement('span');
+    lb.textContent = '刚性曲线';
+    lb.title = '该头发材质沿长度（发根→25%→50%→75%→发尾）的刚性曲线，拖动 5 个控制点调整；点间平滑单调插值，100% 为硬锁定';
+    var val = document.createElement('span');
+    val.className = 'mp-curve-val';
+    head.appendChild(lb); head.appendChild(val);
+    var cv = document.createElement('canvas');
+    cv.className = 'mp-curve-canvas';
+    cv.height = 120;
+    cv.title = '拖动控制点（从左到右：发根、25%、50%、75%、发尾）调整该头发材质的刚性；向上更硬，向下更软';
+    var axis = document.createElement('div');
+    axis.className = 'mp-curve-axis';
+    ['发根', '25%', '50%', '75%', '发尾'].forEach(function (t) {
+      var sp = document.createElement('span');
+      sp.textContent = t;
+      axis.appendChild(sp);
+    });
+    wrap.appendChild(head); wrap.appendChild(cv); wrap.appendChild(axis);
+    var editor = { sys: sys, cv: cv, val: val, drag: -1 };
+    function posOf(ev) {
+      var r = cv.getBoundingClientRect();
+      var padL = 10, padR = 10, padT = 20, padB = 10;
+      return {
+        fx: (ev.clientX - r.left - padL) / Math.max(1, r.width - padL - padR),
+        fy: (ev.clientY - r.top - padT) / Math.max(1, r.height - padT - padB)
+      };
+    }
+    function apply(ev) {
+      if (editor.drag < 0) return;
+      var pos = posOf(ev);
+      var v = (1 - Math.max(0, Math.min(1, pos.fy))) * 100;
+      v = Math.round(v * 5) / 5; // 0.2% steps
+      var vals = hairCurveOf(sys);
+      vals[editor.drag] = Math.max(0, Math.min(100, v));
+      refreshHairCurveEditors();
+      scheduleSave();
+    }
+    cv.addEventListener('pointerdown', function (ev) {
+      var p = posOf(ev);
+      if (p.fx < -0.08 || p.fx > 1.08) return;
+      var best = 0, bd = 1e9;
+      for (var k = 0; k < HAIR_CURVE_N; k++) {
+        var d = Math.abs(p.fx - k / 4);
+        if (d < bd) { bd = d; best = k; }
+      }
+      editor.drag = best;
+      try { cv.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+      ev.preventDefault();
+      apply(ev);
+    });
+    cv.addEventListener('pointermove', function (ev) {
+      if (editor.drag < 0) return;
+      ev.preventDefault();
+      apply(ev);
+    });
+    function end(ev) {
+      if (editor.drag < 0) return;
+      editor.drag = -1;
+      try { cv.releasePointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+      refreshHairCurveEditors();
+    }
+    cv.addEventListener('pointerup', end);
+    cv.addEventListener('pointercancel', end);
+    hairCurveEditors.push(editor);
+    return wrap;
   }
 
   // Reflect hairCfg into the sliders, value labels and per-slider range.
@@ -561,11 +647,7 @@
       var xb = $(d[2]);
       if (xb) xb.title = '把' + d[4] + '可调上限乘 2（当前上限 ' + (Math.round(mx * 100) / 100) + (pct[key] ? '%' : '×') + '）';
     }
-    var ct = $('hpCurveVal');
-    if (ct) ct.textContent = hairCurveText();
-    var cx2 = $('hpCurveX2');
-    if (cx2) cx2.title = '把刚性曲线可调上限乘 2（当前上限 ' + hairCurveFmt(hairCurveMax()) + '%）';
-    drawHairCurve();
+    refreshHairCurveEditors();
   }
 
   function normalizeHairCfg(src) {
@@ -573,26 +655,25 @@
     hairCfg.gravity = hairClamp(src.gravity, 0, hairSliderMax.gravity, 1.0);
     hairCfg.weight = hairClamp(src.weight, 0.1, hairSliderMax.weight, 1.0);
     hairCfg.air = hairClamp(src.air, 0, hairSliderMax.air, 1.0);
-    var cm = hairCurveMax();
-    if (Array.isArray(src.curve) && src.curve.length === HAIR_CURVE_N) {
-      for (var ci = 0; ci < HAIR_CURVE_N; ci++) {
-        hairCfg.curve[ci] = hairClamp(src.curve[ci], 0, cm, HAIR_CURVE_DEFAULT[ci]);
-      }
-    } else {
-      // Migrate the old root / mid / tip piecewise-linear profile by sampling
-      // it at the 5 control positions (root, 25%, 50%, 75%, tip).
-      var r0 = hairClamp(src.root, 0, cm, 12);
-      var m0 = hairClamp(src.mid, 0, cm, 5);
-      var t0 = hairClamp(src.tip, 0, cm, 0);
-      hairCfg.curve = [r0, r0 + (m0 - r0) * 0.5, m0, m0 + (t0 - m0) * 0.5, t0];
-    }
-    hairCfg.root = hairCfg.curve[0];
-    hairCfg.mid = hairCfg.curve[2];
-    hairCfg.tip = hairCfg.curve[4];
     hairCfg.swing = hairClamp(src.swing, 0, hairSliderMax.swing, 1.0);
     hairCfg.collide = hairClamp(src.collide, 0, hairSliderMax.collide, 0);
     hairCfg.headRadius = hairClamp(src.headRadius, 0.2, hairSliderMax.headRadius, 1.0);
     hairCfg.bodyRadius = hairClamp(src.bodyRadius, 0.2, hairSliderMax.bodyRadius, 1.0);
+    // Per hair-material curves (keyed by hair system index). Missing entries
+    // fall back to HAIR_CURVE_DEFAULT via hairCurveOf().
+    var curves = {};
+    if (src.curves && typeof src.curves === 'object' && !Array.isArray(src.curves)) {
+      Object.keys(src.curves).forEach(function (k) {
+        var arr = src.curves[k];
+        if (!Array.isArray(arr) || arr.length !== HAIR_CURVE_N) return;
+        var out = [];
+        for (var ci = 0; ci < HAIR_CURVE_N; ci++) {
+          out.push(hairClamp(arr[ci], 0, 100, HAIR_CURVE_DEFAULT[ci]));
+        }
+        curves[String(k)] = out;
+      });
+    }
+    hairCfg.curves = curves;
   }
 
   function hairBoneRecord(o) {
@@ -604,6 +685,7 @@
 
   function clearHairSystem() {
     hairSystem = null;
+    hairCurveEditors = [];
     if ($('hpRow')) $('hpRow').hidden = true;
   }
 
@@ -1462,11 +1544,12 @@
     updateHairFrame();
     var qd = hs.qd;
     var hp = hs.head.position;
-    var curvePrep0 = hairCurvePrep();
+    var curvePrepCache0 = {};
     for (var ci = 0; ci < hs.chains.length; ci++) {
       var ch = hs.chains[ci];
       var n = ch.rest.length;
-      hairLockMask(ch, curvePrep0);
+      if (!curvePrepCache0[ch.system]) curvePrepCache0[ch.system] = hairCurvePrep(hairCurveOf(ch.system));
+      hairLockMask(ch, curvePrepCache0[ch.system]);
       for (var j = 0; j < n; j++) {
         _hv2.copy(ch.rest[j]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
         ch.cur[j].copy(_hv2);
@@ -1492,7 +1575,7 @@
     var s = Math.max(0, Math.min(hairSliderMax.swing, hairCfg.swing));
     var gravK = hairCfg.gravity;
     var air = Math.max(0.05, hairCfg.air);
-    var curvePrep = hairCurvePrep();
+    var curvePrepCache = {};
     // Restitution: the slider stays gentle (25% -> ~2%, 100% -> 30%) so a
     // contact absorbs energy and the lock drapes on the body instead of
     // springing back; 0 = completely inelastic.
@@ -1544,6 +1627,8 @@
       }
       // stiffness profile + hard-lock mask for this lock (100% plateau =
       // absolute rigid, unaffected by physics of the softer lower segments)
+      var curvePrep = curvePrepCache[ch.system];
+      if (!curvePrep) curvePrep = curvePrepCache[ch.system] = hairCurvePrep(hairCurveOf(ch.system));
       var lockM = hairLockMask(ch, curvePrep);
       // --- 1. root pinned, free particles integrated (Verlet) ---------------
       _hv2.copy(ch.rest[0]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
@@ -1688,8 +1773,8 @@
   }
 
   (function bindHairCfgUi() {
-    var mins = { gravity: 0, weight: 0.1, air: 0, collide: 0, root: 0, mid: 0, tip: 0, swing: 0, headRadius: 0.2, bodyRadius: 0.2 };
-    var fb = { gravity: 1.0, weight: 1.0, air: 1.0, collide: 0, root: 12, mid: 5, tip: 0, swing: 1.0, headRadius: 1.0, bodyRadius: 1.0 };
+    var mins = { gravity: 0, weight: 0.1, air: 0, collide: 0, swing: 0, headRadius: 0.2, bodyRadius: 0.2 };
+    var fb = { gravity: 1.0, weight: 1.0, air: 1.0, collide: 0, swing: 1.0, headRadius: 1.0, bodyRadius: 1.0 };
     HAIR_SLIDER_UI.forEach(function (d) {
       var key = d[0];
       var el = $(d[1]);
@@ -1718,7 +1803,7 @@
         more.hidden = !open;
         moreBtn.textContent = open ? '参数 ▴' : '参数 ▾';
         moreBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-        if (open) drawHairCurve();
+        if (open) refreshHairCurveEditors();
       };
       applyMore();
       moreBtn.addEventListener('click', function () {
@@ -1727,77 +1812,11 @@
         try { localStorage.setItem('mb_hair_more_open', open ? '1' : '0'); } catch (e) { /* ignore */ }
       });
     }
-    // ---- stiffness curve editor (drag 5 control points) -------------------
-    var cv = $('hpCurve');
-    if (cv) {
-      var curveHit = function (ev) {
-        var r = cv.getBoundingClientRect();
-        var padL = 10, padR = 10, padT = 20, padB = 10;
-        var fx = (ev.clientX - r.left - padL) / Math.max(1, r.width - padL - padR);
-        var fy = (ev.clientY - r.top - padT) / Math.max(1, r.height - padT - padB);
-        return { fx: fx, fy: fy };
-      };
-      var curveApply = function (ev) {
-        if (hairCurveDrag < 0) return;
-        var pos = curveHit(ev);
-        var v = (1 - Math.max(0, Math.min(1, pos.fy))) * hairCurveMax();
-        v = Math.round(v * 2) / 2; // 0.5% steps for fine control
-        hairCfg.curve[hairCurveDrag] = Math.max(0, Math.min(hairCurveMax(), v));
-        hairCfg.root = hairCfg.curve[0];
-        hairCfg.mid = hairCfg.curve[2];
-        hairCfg.tip = hairCfg.curve[4];
-        syncHairCfgUi();
-        scheduleSave();
-      };
-      cv.addEventListener('pointerdown', function (ev) {
-        var pos = curveHit(ev);
-        if (pos.fx < -0.08 || pos.fx > 1.08) return;
-        var best = 0, bd = 1e9;
-        for (var k = 0; k < HAIR_CURVE_N; k++) {
-          var dd = Math.abs(pos.fx - k / 4);
-          if (dd < bd) { bd = dd; best = k; }
-        }
-        hairCurveDrag = best;
-        try { cv.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
-        ev.preventDefault();
-        curveApply(ev);
-        drawHairCurve();
-      });
-      cv.addEventListener('pointermove', function (ev) {
-        if (hairCurveDrag < 0) return;
-        ev.preventDefault();
-        curveApply(ev);
-        drawHairCurve();
-      });
-      var curveEnd = function (ev) {
-        if (hairCurveDrag < 0) return;
-        hairCurveDrag = -1;
-        try { cv.releasePointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
-        syncHairCfgUi();
-      };
-      cv.addEventListener('pointerup', curveEnd);
-      cv.addEventListener('pointercancel', curveEnd);
-    }
-    var curveX2 = $('hpCurveX2');
-    if (curveX2) {
-      curveX2.addEventListener('click', function () {
-        hairSliderMax.curve = Math.min(1e9, hairCurveMax() * 2);
-        try { localStorage.setItem('mb_hair_slider_max', JSON.stringify(hairSliderMax)); } catch (e) { /* ignore */ }
-        for (var k = 0; k < HAIR_CURVE_N; k++) {
-          if (hairCfg.curve[k] > hairSliderMax.curve) hairCfg.curve[k] = hairSliderMax.curve;
-        }
-        hairCfg.root = hairCfg.curve[0];
-        hairCfg.mid = hairCfg.curve[2];
-        hairCfg.tip = hairCfg.curve[4];
-        syncHairCfgUi();
-        scheduleSave();
-      });
-    }
-    window.addEventListener('resize', function () { drawHairCurve(); });
+    window.addEventListener('resize', function () { refreshHairCurveEditors(); });
     var rst = $('hpReset');
     if (rst) {
       rst.addEventListener('click', function () {
-        hairCfg = { gravity: 0, weight: 0, air: 0, root: 0, mid: 0, tip: 0, swing: 0, collide: 0, headRadius: 0, bodyRadius: 0, curve: [0, 0, 0, 0, 0] };
+        hairCfg = { gravity: 0, weight: 0, air: 0, swing: 0, collide: 0, headRadius: 0, bodyRadius: 0, curves: {} };
         normalizeHairCfg(HAIR_DEFAULTS);
         syncHairCfgUi();
         scheduleSave();
@@ -2862,6 +2881,7 @@
 
   // ---- material visibility panel (localStorage per model) -----------------
   function buildMaterialPanel(root, matKey) {
+    hairCurveEditors = [];
     var list = $('mpList');
     list.innerHTML = '';
     var hiddenNames = (viewerCfg.hidden && viewerCfg.hidden[matKey]) || [];
@@ -3045,6 +3065,19 @@
         addEdRow('发中', 'mid', -1, 1, 0.05).title = '负值扩散 / 正值收拢';
         addEdRow('发尾', 'tip', -1, 1, 0.05).title = '负值扩散 / 正值收拢';
       }
+      // Per-hair-material stiffness curve (one editor per hair system).
+      if (hairSystem && /^hair\d+/i.test(e.name)) {
+        var hm = /^hair(\d+)/i.exec(e.name);
+        var hsys = hm ? parseInt(hm[1], 10) : -1;
+        var hasHsys = false;
+        for (var hci = 0; hci < hairSystem.chains.length; hci++) {
+          if (hairSystem.chains[hci].system === hsys) { hasHsys = true; break; }
+        }
+        if (hasHsys) {
+          ed.appendChild(createHairCurveBlock(hsys));
+          e._curveSys = hsys;
+        }
+      }
       var foot = document.createElement('div');
       foot.className = 'mp-ed-foot';
       var rst = document.createElement('button');
@@ -3082,6 +3115,7 @@
         if (open) {
           setMatEdStatus(e, '', '');
           syncEditor(e);
+          refreshHairCurveEditors();
           try { item.scrollIntoView({ block: 'nearest' }); } catch (err) { /* ignore */ }
         }
       }
@@ -3324,6 +3358,7 @@
       groupEls.push({ gname: gname, el: sel, head: head, arrow: arrow, editor: ged, members: members });
     });
     matPanelEntries = entries;
+    refreshHairCurveEditors();
     if ($('mpResetMats')) {
       $('mpResetMats').addEventListener('click', function () {
         matOvr.overrides = {};
@@ -3879,14 +3914,14 @@
     applyAllOverrides(model);
     scene.add(model);
 
+    setupAnimations(gltf);
+    setupHairSystem(gltf);
     if (!isThumb) {
       buildMaterialPanel(model, modelId);
       $('matPanel').classList.add('show');
       $('matPanel').classList.toggle('collapsed', !!viewerCfg.collapsed);
       $('mpToggle').textContent = viewerCfg.collapsed ? '+' : '−';
     }
-    setupAnimations(gltf);
-    setupHairSystem(gltf);
 
     var box = new THREE.Box3().setFromObject(model);
     var center = box.getCenter(new THREE.Vector3());
