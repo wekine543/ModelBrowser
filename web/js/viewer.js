@@ -354,15 +354,38 @@
   var HAIR_MAX_STEP = 0.12;    // max particle displacement per substep (m)
   var HAIR_DEFAULTS = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
   var hairCfg = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
-  // Weight slider upper bound: not fixed, the x2 button doubles it on demand
-  // (persisted as a viewer-side preference).
-  var hairWeightMax = (function () {
-    try {
-      var v = parseFloat(localStorage.getItem('mb_hair_weight_max'));
-      if (isFinite(v) && v >= 3) return Math.min(1e6, v);
-    } catch (e) { /* ignore */ }
-    return 3;
+  // Slider upper bounds are not fixed: each slider has an x2 button that
+  // doubles its adjustable range upper bound on demand (persisted viewer-side).
+  var HAIR_SLIDER_MAX_DEF = { gravity: 3, weight: 3, air: 4, collide: 100, root: 100, mid: 100, tip: 100, swing: 2 };
+  var hairSliderMax = (function () {
+    var out = {};
+    var saved = null;
+    try { saved = JSON.parse(localStorage.getItem('mb_hair_slider_max') || 'null'); } catch (e) { saved = null; }
+    Object.keys(HAIR_SLIDER_MAX_DEF).forEach(function (k) {
+      var d = HAIR_SLIDER_MAX_DEF[k];
+      var v = saved && typeof saved[k] === 'number' ? saved[k] : NaN;
+      if (isFinite(v) && v >= d) v = Math.min(1e9, v); else v = d;
+      // migrate the previous single-slider weight preference if present
+      if (k === 'weight') {
+        try {
+          var oldW = parseFloat(localStorage.getItem('mb_hair_weight_max'));
+          if (!saved && isFinite(oldW) && oldW > v) v = Math.min(1e9, oldW);
+        } catch (e2) { /* ignore */ }
+      }
+      out[k] = v;
+    });
+    return out;
   })();
+  var HAIR_SLIDER_UI = [
+    ['gravity', 'hpGravity', 'hpGravityX2', 'hpGravityVal', '重力'],
+    ['weight', 'hpWeight', 'hpWeightX2', 'hpWeightVal', '重量'],
+    ['air', 'hpAir', 'hpAirX2', 'hpAirVal', '空气阻力'],
+    ['collide', 'hpCollide', 'hpCollideX2', 'hpCollideVal', '碰撞反弹'],
+    ['root', 'hpRoot', 'hpRootX2', 'hpRootVal', '发根刚性'],
+    ['mid', 'hpMid', 'hpMidX2', 'hpMidVal', '发中刚性'],
+    ['tip', 'hpTip', 'hpTipX2', 'hpTipVal', '发尾刚性'],
+    ['swing', 'hpSwing', 'hpSwingX2', 'hpSwingVal', '刘海摆幅']
+  ];
   var _hv1 = new THREE.Vector3();
   var _hv2 = new THREE.Vector3();
   var _hv3 = new THREE.Vector3();
@@ -379,39 +402,29 @@
     return Math.max(lo, Math.min(hi, v));
   }
 
-  // Reflect hairCfg into the sliders + value labels.
+  // Reflect hairCfg into the sliders, value labels and per-slider range.
   function syncHairCfgUi() {
-    var map = [
-      ['hpGravity', 'hpGravityVal', hairCfg.gravity, 2, false],
-      ['hpWeight', 'hpWeightVal', hairCfg.weight, 2, false],
-      ['hpAir', 'hpAirVal', hairCfg.air, 2, false],
-      ['hpCollide', 'hpCollideVal', hairCfg.collide, 0, true],
-      ['hpRoot', 'hpRootVal', hairCfg.root, 0, true],
-      ['hpMid', 'hpMidVal', hairCfg.mid, 0, true],
-      ['hpTip', 'hpTipVal', hairCfg.tip, 0, true],
-      ['hpSwing', 'hpSwingVal', hairCfg.swing, 2, false]
-    ];
-    for (var i = 0; i < map.length; i++) {
-      var inp = $(map[i][0]), lab = $(map[i][1]), v = map[i][2];
-      if (inp) inp.value = String(v);
-      if (lab) lab.textContent = map[i][4] ? (Math.round(v) + '%') : (v.toFixed(map[i][3]) + '×');
+    var pct = { collide: 1, root: 1, mid: 1, tip: 1 };
+    for (var i = 0; i < HAIR_SLIDER_UI.length; i++) {
+      var d = HAIR_SLIDER_UI[i], key = d[0];
+      var inp = $(d[1]), lab = $(d[3]), v = hairCfg[key], mx = hairSliderMax[key];
+      if (inp) { inp.max = String(mx); inp.value = String(v); }
+      if (lab) lab.textContent = pct[key] ? (Math.round(v) + '%') : (v.toFixed(2) + '×');
+      var xb = $(d[2]);
+      if (xb) xb.title = '把' + d[4] + '可调上限乘 2（当前上限 ' + (Math.round(mx * 100) / 100) + (pct[key] ? '%' : '×') + '）';
     }
-    var wInp = $('hpWeight');
-    if (wInp) wInp.max = String(hairWeightMax);
-    var wX2 = $('hpWeightX2');
-    if (wX2) wX2.title = '把重量可调上限乘 2（当前上限 ' + (Math.round(hairWeightMax * 100) / 100) + '×）';
   }
 
   function normalizeHairCfg(src) {
     src = src || {};
-    hairCfg.gravity = hairClamp(src.gravity, 0, 3, 1.0);
-    hairCfg.weight = hairClamp(src.weight, 0.1, hairWeightMax, 1.0);
-    hairCfg.air = hairClamp(src.air, 0, 4, 1.0);
-    hairCfg.root = hairClamp(src.root, 0, 100, 12);
-    hairCfg.mid = hairClamp(src.mid, 0, 100, 5);
-    hairCfg.tip = hairClamp(src.tip, 0, 100, 0);
-    hairCfg.swing = hairClamp(src.swing, 0, 2, 1.0);
-    hairCfg.collide = hairClamp(src.collide, 0, 100, 25);
+    hairCfg.gravity = hairClamp(src.gravity, 0, hairSliderMax.gravity, 1.0);
+    hairCfg.weight = hairClamp(src.weight, 0.1, hairSliderMax.weight, 1.0);
+    hairCfg.air = hairClamp(src.air, 0, hairSliderMax.air, 1.0);
+    hairCfg.root = hairClamp(src.root, 0, hairSliderMax.root, 12);
+    hairCfg.mid = hairClamp(src.mid, 0, hairSliderMax.mid, 5);
+    hairCfg.tip = hairClamp(src.tip, 0, hairSliderMax.tip, 0);
+    hairCfg.swing = hairClamp(src.swing, 0, hairSliderMax.swing, 1.0);
+    hairCfg.collide = hairClamp(src.collide, 0, hairSliderMax.collide, 25);
   }
 
   function hairBoneRecord(o) {
@@ -891,7 +904,7 @@
     var hs = hairSystem;
     var qd = hs.qd;
     var hp = hs.head.position;
-    var s = Math.max(0, Math.min(2, hairCfg.swing));
+    var s = Math.max(0, Math.min(hairSliderMax.swing, hairCfg.swing));
     var gravK = hairCfg.gravity;
     var air = Math.max(0.05, hairCfg.air);
     var pRoot = hairCfg.root * 0.01;
@@ -901,7 +914,7 @@
     var gAcc = HAIR_G * gravK * hs.scale;
     // Weight = inertia: heavier hair resists small disturbances and settles
     // faster (velocity damping and internal friction both scale with it).
-    var weight = Math.max(0.1, Math.min(hairWeightMax, hairCfg.weight));
+    var weight = Math.max(0.1, Math.min(hairSliderMax.weight, hairCfg.weight));
     // exponential velocity damping per substep; air slider scales drag
     var keep = Math.exp(-(0.45 + 2.1 * air) * weight * h);
     // internal friction between neighbouring joints of the same lock: a
@@ -1001,35 +1014,28 @@
   }
 
   (function bindHairCfgUi() {
-    var defs = [
-      ['hpGravity', 'gravity', 0, 3, 1.0],
-      ['hpWeight', 'weight', 0.1, 3, 1.0],
-      ['hpAir', 'air', 0, 4, 1.0],
-      ['hpCollide', 'collide', 0, 100, 25],
-      ['hpRoot', 'root', 0, 100, 12],
-      ['hpMid', 'mid', 0, 100, 5],
-      ['hpTip', 'tip', 0, 100, 0],
-      ['hpSwing', 'swing', 0, 2, 1.0]
-    ];
-    defs.forEach(function (d) {
-      var el = $(d[0]);
-      if (!el) return;
-      el.addEventListener('input', function () {
-        var hi = d[1] === 'weight' ? hairWeightMax : d[3];
-        hairCfg[d[1]] = hairClamp(this.value, d[2], hi, d[4]);
-        syncHairCfgUi();
-        scheduleSave();
-      });
+    var mins = { gravity: 0, weight: 0.1, air: 0, collide: 0, root: 0, mid: 0, tip: 0, swing: 0 };
+    var fb = { gravity: 1.0, weight: 1.0, air: 1.0, collide: 25, root: 12, mid: 5, tip: 0, swing: 1.0 };
+    HAIR_SLIDER_UI.forEach(function (d) {
+      var key = d[0];
+      var el = $(d[1]);
+      if (el) {
+        el.addEventListener('input', function () {
+          hairCfg[key] = hairClamp(this.value, mins[key], hairSliderMax[key], fb[key]);
+          syncHairCfgUi();
+          scheduleSave();
+        });
+      }
+      var xb = $(d[2]);
+      if (xb) {
+        xb.addEventListener('click', function () {
+          hairSliderMax[key] = Math.min(1e9, hairSliderMax[key] * 2);
+          try { localStorage.setItem('mb_hair_slider_max', JSON.stringify(hairSliderMax)); } catch (e) { /* ignore */ }
+          if (hairCfg[key] > hairSliderMax[key]) hairCfg[key] = hairSliderMax[key];
+          syncHairCfgUi();
+        });
+      }
     });
-    var wX2 = $('hpWeightX2');
-    if (wX2) {
-      wX2.addEventListener('click', function () {
-        hairWeightMax = Math.min(1e6, hairWeightMax * 2);
-        try { localStorage.setItem('mb_hair_weight_max', String(hairWeightMax)); } catch (e) { /* ignore */ }
-        if (hairCfg.weight > hairWeightMax) hairCfg.weight = hairWeightMax;
-        syncHairCfgUi();
-      });
-    }
     var moreBtn = $('hpMoreBtn'), more = $('hpMore');
     if (moreBtn && more) {
       var open = false;
