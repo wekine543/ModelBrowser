@@ -5,7 +5,7 @@ public sealed class HairConfig
 {
     /// <summary>Gravity multiplier (0..3, 1 = default).</summary>
     public double Gravity { get; set; } = 1.0;
-    /// <summary>Weight / inertia multiplier (0.1..3, 1 = default).</summary>
+    /// <summary>Weight / inertia multiplier (0.1..1000, 1 = default; the viewer slider upper bound is user-expandable).</summary>
     public double Weight { get; set; } = 1.0;
     /// <summary>Air drag multiplier (0..4, 1 = default).</summary>
     public double Air { get; set; } = 1.0;
@@ -24,7 +24,7 @@ public sealed class HairConfig
         return new HairConfig
         {
             Gravity = Clamp(c.Gravity, 0, 3, 1.0),
-            Weight = Clamp(c.Weight, 0.1, 3, 1.0),
+            Weight = Clamp(c.Weight, 0.1, 1000, 1.0),
             Air = Clamp(c.Air, 0, 4, 1.0),
             Root = Clamp(c.Root, 0, 100, 12),
             Mid = Clamp(c.Mid, 0, 100, 5),

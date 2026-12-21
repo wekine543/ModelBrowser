@@ -354,6 +354,15 @@
   var HAIR_MAX_STEP = 0.12;    // max particle displacement per substep (m)
   var HAIR_DEFAULTS = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
   var hairCfg = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 25 };
+  // Weight slider upper bound: not fixed, the x2 button doubles it on demand
+  // (persisted as a viewer-side preference).
+  var hairWeightMax = (function () {
+    try {
+      var v = parseFloat(localStorage.getItem('mb_hair_weight_max'));
+      if (isFinite(v) && v >= 3) return Math.min(1e6, v);
+    } catch (e) { /* ignore */ }
+    return 3;
+  })();
   var _hv1 = new THREE.Vector3();
   var _hv2 = new THREE.Vector3();
   var _hv3 = new THREE.Vector3();
@@ -387,12 +396,16 @@
       if (inp) inp.value = String(v);
       if (lab) lab.textContent = map[i][4] ? (Math.round(v) + '%') : (v.toFixed(map[i][3]) + '×');
     }
+    var wInp = $('hpWeight');
+    if (wInp) wInp.max = String(hairWeightMax);
+    var wX2 = $('hpWeightX2');
+    if (wX2) wX2.title = '把重量可调上限乘 2（当前上限 ' + (Math.round(hairWeightMax * 100) / 100) + '×）';
   }
 
   function normalizeHairCfg(src) {
     src = src || {};
     hairCfg.gravity = hairClamp(src.gravity, 0, 3, 1.0);
-    hairCfg.weight = hairClamp(src.weight, 0.1, 3, 1.0);
+    hairCfg.weight = hairClamp(src.weight, 0.1, hairWeightMax, 1.0);
     hairCfg.air = hairClamp(src.air, 0, 4, 1.0);
     hairCfg.root = hairClamp(src.root, 0, 100, 12);
     hairCfg.mid = hairClamp(src.mid, 0, 100, 5);
@@ -888,7 +901,7 @@
     var gAcc = HAIR_G * gravK * hs.scale;
     // Weight = inertia: heavier hair resists small disturbances and settles
     // faster (velocity damping and internal friction both scale with it).
-    var weight = Math.max(0.1, Math.min(3, hairCfg.weight));
+    var weight = Math.max(0.1, Math.min(hairWeightMax, hairCfg.weight));
     // exponential velocity damping per substep; air slider scales drag
     var keep = Math.exp(-(0.45 + 2.1 * air) * weight * h);
     // internal friction between neighbouring joints of the same lock: a
@@ -1002,11 +1015,21 @@
       var el = $(d[0]);
       if (!el) return;
       el.addEventListener('input', function () {
-        hairCfg[d[1]] = hairClamp(this.value, d[2], d[3], d[4]);
+        var hi = d[1] === 'weight' ? hairWeightMax : d[3];
+        hairCfg[d[1]] = hairClamp(this.value, d[2], hi, d[4]);
         syncHairCfgUi();
         scheduleSave();
       });
     });
+    var wX2 = $('hpWeightX2');
+    if (wX2) {
+      wX2.addEventListener('click', function () {
+        hairWeightMax = Math.min(1e6, hairWeightMax * 2);
+        try { localStorage.setItem('mb_hair_weight_max', String(hairWeightMax)); } catch (e) { /* ignore */ }
+        if (hairCfg.weight > hairWeightMax) hairCfg.weight = hairWeightMax;
+        syncHairCfgUi();
+      });
+    }
     var moreBtn = $('hpMoreBtn'), more = $('hpMore');
     if (moreBtn && more) {
       var open = false;
