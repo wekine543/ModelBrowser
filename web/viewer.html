@@ -517,6 +517,18 @@
           <button type="button" id="hpCollideX2" class="hp-x2" title="把碰撞反弹可调上限乘 2">×2</button>
         </div>
         <div class="hp-item">
+          <span class="hp-name" title="头部碰撞体（头皮椭球 + 颈胶囊）半径倍率：调大让头发离开头皮/头侧，调小让发根更贴头皮">头部碰撞半径</span>
+          <input type="range" id="hpHeadRadius" min="0.2" max="2" step="0.05" value="1">
+          <span id="hpHeadRadiusVal" class="hp-val">1.00×</span>
+          <button type="button" id="hpHeadRadiusX2" class="hp-x2" title="把头部碰撞半径可调上限乘 2">×2</button>
+        </div>
+        <div class="hp-item">
+          <span class="hp-name" title="身体碰撞体（胸/腹/臀椭球、肩/锁骨/手臂胶囊）半径倍率：调大减少头发陷入肩膀和背部，调小让头发更贴身">身体碰撞半径</span>
+          <input type="range" id="hpBodyRadius" min="0.2" max="2" step="0.05" value="1">
+          <span id="hpBodyRadiusVal" class="hp-val">1.00×</span>
+          <button type="button" id="hpBodyRadiusX2" class="hp-x2" title="把身体碰撞半径可调上限乘 2">×2</button>
+        </div>
+        <div class="hp-item">
           <span class="hp-name" title="靠近头皮的发根段保持造型的刚性">发根刚性</span>
           <input type="range" id="hpRoot" min="0" max="100" step="1" value="12">
           <span id="hpRootVal" class="hp-val">12%</span>

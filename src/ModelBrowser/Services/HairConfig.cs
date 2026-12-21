@@ -17,6 +17,10 @@ public sealed class HairConfig
     public double Swing { get; set; } = 1.0;
     /// <summary>Body-collision bounce in percent (0 = absorb / drape, higher = springier; viewer range is user-expandable).</summary>
     public double Collide { get; set; } = 0;
+    /// <summary>Head collider radius multiplier (0.2..1e9, 1 = default; viewer range is user-expandable).</summary>
+    public double HeadRadius { get; set; } = 1.0;
+    /// <summary>Body / shoulder / arm collider radius multiplier (0.2..1e9, 1 = default; viewer range is user-expandable).</summary>
+    public double BodyRadius { get; set; } = 1.0;
 
     public static HairConfig Normalize(HairConfig? c)
     {
@@ -31,6 +35,8 @@ public sealed class HairConfig
             Tip = Clamp(c.Tip, 0, 1e9, 0),
             Swing = Clamp(c.Swing, 0, 1e9, 1.0),
             Collide = Clamp(c.Collide, 0, 1e9, 0),
+            HeadRadius = Clamp(c.HeadRadius, 0.2, 1e9, 1.0),
+            BodyRadius = Clamp(c.BodyRadius, 0.2, 1e9, 1.0),
         };
     }
 

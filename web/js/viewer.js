@@ -357,11 +357,11 @@
   var HAIR_BEND_BASE = 0.06;   // weak permanent bending memory (keeps free locks from ringing/knotting)
   var HAIR_KINK_ANGLE = 0.55;  // local bend angle (rad) above which a sharp kink is resisted
   var HAIR_KINK_RANGE = 0.45;  // extra angle (rad) to reach full anti-kink strength
-  var HAIR_DEFAULTS = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0 };
-  var hairCfg = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0 };
+  var HAIR_DEFAULTS = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0, headRadius: 1.0, bodyRadius: 1.0 };
+  var hairCfg = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0, headRadius: 1.0, bodyRadius: 1.0 };
   // Slider upper bounds are not fixed: each slider has an x2 button that
   // doubles its adjustable range upper bound on demand (persisted viewer-side).
-  var HAIR_SLIDER_MAX_DEF = { gravity: 3, weight: 3, air: 4, collide: 100, root: 100, mid: 100, tip: 100, swing: 2 };
+  var HAIR_SLIDER_MAX_DEF = { gravity: 3, weight: 3, air: 4, collide: 100, root: 100, mid: 100, tip: 100, swing: 2, headRadius: 2, bodyRadius: 2 };
   var hairSliderMax = (function () {
     var out = {};
     var saved = null;
@@ -389,7 +389,9 @@
     ['root', 'hpRoot', 'hpRootX2', 'hpRootVal', '发根刚性'],
     ['mid', 'hpMid', 'hpMidX2', 'hpMidVal', '发中刚性'],
     ['tip', 'hpTip', 'hpTipX2', 'hpTipVal', '发尾刚性'],
-    ['swing', 'hpSwing', 'hpSwingX2', 'hpSwingVal', '刘海摆幅']
+    ['swing', 'hpSwing', 'hpSwingX2', 'hpSwingVal', '刘海摆幅'],
+    ['headRadius', 'hpHeadRadius', 'hpHeadRadiusX2', 'hpHeadRadiusVal', '头部碰撞半径'],
+    ['bodyRadius', 'hpBodyRadius', 'hpBodyRadiusX2', 'hpBodyRadiusVal', '身体碰撞半径']
   ];
   var _hv1 = new THREE.Vector3();
   var _hv2 = new THREE.Vector3();
@@ -433,6 +435,8 @@
     hairCfg.tip = hairClamp(src.tip, 0, hairSliderMax.tip, 0);
     hairCfg.swing = hairClamp(src.swing, 0, hairSliderMax.swing, 1.0);
     hairCfg.collide = hairClamp(src.collide, 0, hairSliderMax.collide, 0);
+    hairCfg.headRadius = hairClamp(src.headRadius, 0.2, hairSliderMax.headRadius, 1.0);
+    hairCfg.bodyRadius = hairClamp(src.bodyRadius, 0.2, hairSliderMax.bodyRadius, 1.0);
   }
 
   function hairBoneRecord(o) {
@@ -703,22 +707,22 @@
     var dist = head.restP.distanceTo((hip || chest || head).restP);
     var scale = Math.max(0.5, Math.min(2.0, dist / 0.553));
     function addAnim(b) { if (b && animBones.indexOf(b) < 0) animBones.push(b); }
-    function addSphere(ra, p, r) {
+    function addSphere(ra, p, r, grp) {
       addAnim(ra);
-      cols.push({ kind: 0, a: ra, ao: p.clone().sub(ra.restP), r: r, rpa: p.clone(), pa: new THREE.Vector3() });
+      cols.push({ kind: 0, a: ra, ao: p.clone().sub(ra.restP), r: r, grp: grp || 'body', rpa: p.clone(), pa: new THREE.Vector3() });
     }
-    function addCapsule(ra, pa, rb, pb, r) {
+    function addCapsule(ra, pa, rb, pb, r, grp) {
       addAnim(ra); addAnim(rb);
       cols.push({
         kind: 1, a: ra, ao: pa.clone().sub(ra.restP), b: rb, bo: pb.clone().sub(rb.restP),
-        r: r, rpa: pa.clone(), rpb: pb.clone(), pa: new THREE.Vector3(), pb: new THREE.Vector3()
+        r: r, grp: grp || 'body', rpa: pa.clone(), rpb: pb.clone(), pa: new THREE.Vector3(), pb: new THREE.Vector3()
       });
     }
-    function addEllipsoid(ra, c, rx, ry, rz) {
+    function addEllipsoid(ra, c, rx, ry, rz, grp) {
       addAnim(ra);
       cols.push({
         kind: 2, a: ra, ao: c.clone().sub(ra.restP), rx: rx, ry: ry, rz: rz, r: Math.min(rx, ry, rz),
-        rpa: c.clone(), pa: new THREE.Vector3()
+        grp: grp || 'body', rpa: c.clone(), pa: new THREE.Vector3()
       });
     }
     var hp = head.restP;
@@ -739,7 +743,7 @@
     var fit = { clouds: [], samples: [] };
     addEllipsoid(head,
       new THREE.Vector3(hp.x, hp.y + 0.058 * scale, hp.z + 0.004 * scale),
-      0.099 * scale, 0.105 * scale, 0.095 * scale);
+      0.099 * scale, 0.105 * scale, 0.095 * scale, 'head');
     // Chest / back (Torso upper: x±0.145, y 1.36..1.68, z center -0.105)
     if (chest) {
       addEllipsoid(chest,
@@ -760,7 +764,7 @@
         0.185 * scale, 0.155 * scale, 0.140 * scale);
     }
     // Neck: short capsule from neck to head base.
-    if (bones.neck) addCapsule(bones.neck, bones.neck.restP.clone(), head, head.restP.clone(), 0.040 * scale);
+    if (bones.neck) addCapsule(bones.neck, bones.neck.restP.clone(), head, head.restP.clone(), 0.040 * scale, 'head');
     // Shoulders / sleeves / arms: collar->shoulder->elbow->hand capsules plus
     // a shoulder cap sphere. Radii fitted to the Shoulders cloth mesh
     // (vertex distance to the shoulder->elbow line: p50 4.6 cm, p90 5.6 cm).
@@ -797,34 +801,44 @@
     var cols = hs.colliders;
     var reff = ch.reff[j];
     var ox = p.x, oy = p.y, oz = p.z;
+    var headRad = Math.max(0.05, Math.min(hairSliderMax.headRadius, hairCfg.headRadius));
+    var bodyRad = Math.max(0.05, Math.min(hairSliderMax.bodyRadius, hairCfg.bodyRadius));
     for (var it = 0; it < 3; it++) {
       var moved = false;
       for (var c = 0; c < cols.length; c++) {
         var re = reff[c];
         if (re <= 1e-4) continue;
         var col = cols[c];
+        var rs = col.grp === 'head' ? headRad : bodyRad;
         if (col.kind === 0) {
+          var reS = re * rs;
           _hv4.copy(p).sub(col.pa);
           var d = _hv4.length();
-          if (d < re) {
+          if (d < reS) {
             if (d < 1e-6) _hv4.set(0, 0, 1); else _hv4.multiplyScalar(1 / d);
-            p.copy(col.pa).addScaledVector(_hv4, re);
+            p.copy(col.pa).addScaledVector(_hv4, reS);
             moved = true;
           }
         } else if (col.kind === 2) {
-          // ellipsoid: normalized distance in the anchor bone's rest frame
+          // ellipsoid: normalized distance in the anchor bone's rest frame.
+          // Radii are scaled by the group's radius slider; for the head the
+          // rest-depth allowance is kept relative to the un-scaled head
+          // surface (re / rs) so scalp roots stay put whatever the radius.
+          var rxS = col.rx * rs, ryS = col.ry * rs, rzS = col.rz * rs;
           _hv4.copy(p).sub(col.pa).applyQuaternion(col.a.invDq);
-          var nx = _hv4.x / col.rx, ny = _hv4.y / col.ry, nz = _hv4.z / col.rz;
+          var nx = _hv4.x / rxS, ny = _hv4.y / ryS, nz = _hv4.z / rzS;
           var n = Math.sqrt(nx * nx + ny * ny + nz * nz);
-          if (n < re) {
+          var reN = col.grp === 'head' ? Math.min(1, re / rs) : re;
+          if (n < reN) {
             if (n < 1e-6) { nx = 0; ny = 0; nz = -1; n = 1; }
-            var f = re / n;
-            _hv4.set(nx * f * col.rx, ny * f * col.ry, nz * f * col.rz)
+            var f = reN / n;
+            _hv4.set(nx * f * rxS, ny * f * ryS, nz * f * rzS)
               .applyQuaternion(col.a.dq).add(col.pa);
             p.copy(_hv4);
             moved = true;
           }
         } else {
+          var reC = re * rs;
           _hv4.copy(col.pb).sub(col.pa);
           var l2 = _hv4.lengthSq();
           var t = l2 > 1e-12 ? _hv3.copy(p).sub(col.pa).dot(_hv4) / l2 : 0;
@@ -832,9 +846,9 @@
           _hv3.copy(col.pa).addScaledVector(_hv4, t);
           _hv4.copy(p).sub(_hv3);
           var dd = _hv4.length();
-          if (dd < re) {
+          if (dd < reC) {
             if (dd < 1e-6) _hv4.set(0, 0, 1); else _hv4.multiplyScalar(1 / dd);
-            p.copy(_hv3).addScaledVector(_hv4, re);
+            p.copy(_hv3).addScaledVector(_hv4, reC);
             moved = true;
           }
         }
@@ -1479,8 +1493,8 @@
   }
 
   (function bindHairCfgUi() {
-    var mins = { gravity: 0, weight: 0.1, air: 0, collide: 0, root: 0, mid: 0, tip: 0, swing: 0 };
-    var fb = { gravity: 1.0, weight: 1.0, air: 1.0, collide: 0, root: 12, mid: 5, tip: 0, swing: 1.0 };
+    var mins = { gravity: 0, weight: 0.1, air: 0, collide: 0, root: 0, mid: 0, tip: 0, swing: 0, headRadius: 0.2, bodyRadius: 0.2 };
+    var fb = { gravity: 1.0, weight: 1.0, air: 1.0, collide: 0, root: 12, mid: 5, tip: 0, swing: 1.0, headRadius: 1.0, bodyRadius: 1.0 };
     HAIR_SLIDER_UI.forEach(function (d) {
       var key = d[0];
       var el = $(d[1]);
@@ -1520,7 +1534,7 @@
     var rst = $('hpReset');
     if (rst) {
       rst.addEventListener('click', function () {
-        hairCfg = { gravity: 0, weight: 0, air: 0, root: 0, mid: 0, tip: 0, swing: 0, collide: 0 };
+        hairCfg = { gravity: 0, weight: 0, air: 0, root: 0, mid: 0, tip: 0, swing: 0, collide: 0, headRadius: 0, bodyRadius: 0 };
         normalizeHairCfg(HAIR_DEFAULTS);
         syncHairCfgUi();
         scheduleSave();
