@@ -353,6 +353,7 @@
   var HAIR_SOLVER_ITERS = 3;
   var HAIR_MAX_STEP = 0.12;    // max particle displacement per substep (m)
   var HAIR_CONTACT_MU = 0.55;  // Coulomb friction between hair and body/clothes
+  var HAIR_BEND_RATE = 32;     // Cosserat-rod-like curvature stiffness rate (1/s)
   var HAIR_DEFAULTS = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0 };
   var hairCfg = { gravity: 1.0, weight: 1.0, air: 1.0, root: 12, mid: 5, tip: 0, swing: 1.0, collide: 0 };
   // Slider upper bounds are not fixed: each slider has an x2 button that
@@ -393,6 +394,7 @@
   var _hv4 = new THREE.Vector3();
   var _hv5 = new THREE.Vector3();
   var _hc1 = new THREE.Vector3();
+  var _hSdfPush = new THREE.Vector3();
   var _hq1 = new THREE.Quaternion();
   var _hq2 = new THREE.Quaternion();
   var _hqW = new THREE.Quaternion();
@@ -440,6 +442,245 @@
     if ($('hpRow')) $('hpRow').hidden = true;
   }
 
+  // ---- body signed-distance fields (fitted to real body mesh) -----------
+  // The torso/shoulders/hips hulls are baked from the actual clothed body
+  // mesh into a small voxel SDF (1.2% of body scale voxels). Hair collides
+  // against the real shoulder / chest / hip silhouette, so strands wrap
+  // around the shoulder and drape down instead of being shoved around by a
+  // fat generic capsule or wedged by per-joint rest-clearance hacks.
+  function hairPtTriDist2(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) {
+    var abx = bx - ax, aby = by - ay, abz = bz - az;
+    var acx = cx - ax, acy = cy - ay, acz = cz - az;
+    var apx = px - ax, apy = py - ay, apz = pz - az;
+    var d1 = abx * apx + aby * apy + abz * apz;
+    var d2 = acx * apx + acy * apy + acz * apz;
+    if (d1 <= 0 && d2 <= 0) return apx * apx + apy * apy + apz * apz;
+    var bpx = px - bx, bpy = py - by, bpz = pz - bz;
+    var d3 = abx * bpx + aby * bpy + abz * bpz;
+    var d4 = acx * bpx + acy * bpy + acz * bpz;
+    if (d3 >= 0 && d4 <= d3) return bpx * bpx + bpy * bpy + bpz * bpz;
+    var vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+      var v = d1 / (d1 - d3);
+      var qx = apx - v * abx, qy = apy - v * aby, qz = apz - v * abz;
+      return qx * qx + qy * qy + qz * qz;
+    }
+    var cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+    var d5 = abx * cpx + aby * cpy + abz * cpz;
+    var d6 = acx * cpx + acy * cpy + acz * cpz;
+    if (d6 >= 0 && d5 <= d6) return cpx * cpx + cpy * cpy + cpz * cpz;
+    var vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+      var w = d2 / (d2 - d6);
+      var qx2 = apx - w * acx, qy2 = apy - w * acy, qz2 = apz - w * acz;
+      return qx2 * qx2 + qy2 * qy2 + qz2 * qz2;
+    }
+    var va = d3 * d6 - d5 * d4;
+    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+      var w2 = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+      var qx3 = bpx - w2 * (bpx - cpx), qy3 = bpy - w2 * (bpy - cpy), qz3 = bpz - w2 * (bpz - cpz);
+      return qx3 * qx3 + qy3 * qy3 + qz3 * qz3;
+    }
+    var denom = 1 / (va + vb + vc);
+    var v2 = vb * denom, w3 = vc * denom;
+    var qx4 = apx - v2 * abx - w3 * acx;
+    var qy4 = apy - v2 * aby - w3 * acy;
+    var qz4 = apz - v2 * abz - w3 * acz;
+    return qx4 * qx4 + qy4 * qy4 + qz4 * qz4;
+  }
+
+  function hairEdt1d(n, f, out, v, z) {
+    var k = 0;
+    v[0] = 0; z[0] = -Infinity; z[1] = Infinity;
+    for (var q = 1; q < n; q++) {
+      var s;
+      while (true) {
+        var p0 = v[k];
+        s = ((f[q] + q * q) - (f[p0] + p0 * p0)) / (2 * q - 2 * p0);
+        if (s <= z[k] && k > 0) k--; else break;
+      }
+      if (s <= z[k]) {
+        // degenerate: replace the only parabola
+        v[k] = q; z[k] = -Infinity; z[k + 1] = Infinity;
+      } else {
+        k++; v[k] = q; z[k] = s; z[k + 1] = Infinity;
+      }
+    }
+    k = 0;
+    for (var q2 = 0; q2 < n; q2++) {
+      while (z[k + 1] < q2) k++;
+      var p2 = v[k], diff = q2 - p2;
+      out[q2] = diff * diff + f[p2];
+    }
+  }
+
+  function hairEdt3d(size, initF) {
+    var N = size[0] * size[1] * size[2];
+    var a = new Float64Array(N), b = new Float64Array(N);
+    for (var i = 0; i < N; i++) a[i] = initF(i);
+    var maxD = Math.max(size[0], size[1], size[2]) + 2;
+    var fLine = new Float64Array(maxD), oLine = new Float64Array(maxD);
+    var vArr = new Int32Array(maxD), zArr = new Float64Array(maxD + 1);
+    var nx = size[0], ny = size[1], nz = size[2];
+    var x, y, z, idx, t;
+    // z axis
+    for (x = 0; x < nx; x++) for (y = 0; y < ny; y++) {
+      for (z = 0; z < nz; z++) fLine[z] = a[(x * ny + y) * nz + z];
+      hairEdt1d(nz, fLine, oLine, vArr, zArr);
+      for (z = 0; z < nz; z++) b[(x * ny + y) * nz + z] = oLine[z];
+    }
+    // y axis
+    for (x = 0; x < nx; x++) for (z = 0; z < nz; z++) {
+      for (y = 0; y < ny; y++) fLine[y] = b[(x * ny + y) * nz + z];
+      hairEdt1d(ny, fLine, oLine, vArr, zArr);
+      for (y = 0; y < ny; y++) a[(x * ny + y) * nz + z] = oLine[y];
+    }
+    // x axis
+    for (y = 0; y < ny; y++) for (z = 0; z < nz; z++) {
+      for (x = 0; x < nx; x++) fLine[x] = a[(x * ny + y) * nz + z];
+      hairEdt1d(nx, fLine, oLine, vArr, zArr);
+      for (x = 0; x < nx; x++) b[(x * ny + y) * nz + z] = oLine[x];
+    }
+    return b;
+  }
+
+  function buildBodySdf(tris, cell, pad) {
+    var nt = tris.length / 9;
+    if (nt < 100) return null;
+    var minX = Infinity, minY = Infinity, minZ = Infinity;
+    var maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (var i = 0; i < tris.length; i += 3) {
+      var vx = tris[i], vy = tris[i + 1], vz = tris[i + 2];
+      if (vx < minX) minX = vx; if (vx > maxX) maxX = vx;
+      if (vy < minY) minY = vy; if (vy > maxY) maxY = vy;
+      if (vz < minZ) minZ = vz; if (vz > maxZ) maxZ = vz;
+    }
+    var x0 = minX - pad + cell * 0.5;
+    var y0 = minY - pad + cell * 0.5;
+    var z0 = minZ - pad + cell * 0.5;
+    var nx = Math.max(3, Math.ceil((maxX + pad - x0) / cell) + 1);
+    var ny = Math.max(3, Math.ceil((maxY + pad - y0) / cell) + 1);
+    var nz = Math.max(3, Math.ceil((maxZ + pad - z0) / cell) + 1);
+    var N = nx * ny * nz;
+    if (N > 700000) return null;
+    var mask = new Uint8Array(N);
+    var thr2 = (0.95 * cell) * (0.95 * cell);
+    var invC = 1 / cell;
+    for (var t = 0; t < nt; t++) {
+      var o = t * 9;
+      var ax = tris[o], ay = tris[o + 1], az = tris[o + 2];
+      var bx = tris[o + 3], by = tris[o + 4], bz = tris[o + 5];
+      var cx = tris[o + 6], cy = tris[o + 7], cz = tris[o + 8];
+      var tminX = Math.min(ax, bx, cx), tmaxX = Math.max(ax, bx, cx);
+      var tminY = Math.min(ay, by, cy), tmaxY = Math.max(ay, by, cy);
+      var tminZ = Math.min(az, bz, cz), tmaxZ = Math.max(az, bz, cz);
+      var i0 = Math.max(0, Math.floor((tminX - x0) * invC) - 1);
+      var i1 = Math.min(nx - 1, Math.ceil((tmaxX - x0) * invC) + 1);
+      var j0 = Math.max(0, Math.floor((tminY - y0) * invC) - 1);
+      var j1 = Math.min(ny - 1, Math.ceil((tmaxY - y0) * invC) + 1);
+      var k0 = Math.max(0, Math.floor((tminZ - z0) * invC) - 1);
+      var k1 = Math.min(nz - 1, Math.ceil((tmaxZ - z0) * invC) + 1);
+      for (var ix = i0; ix <= i1; ix++) {
+        var px = x0 + ix * cell;
+        for (var iy = j0; iy <= j1; iy++) {
+          var py = y0 + iy * cell;
+          for (var iz = k0; iz <= k1; iz++) {
+            var pz = z0 + iz * cell;
+            var d2 = hairPtTriDist2(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz);
+            if (d2 <= thr2) mask[(ix * ny + iy) * nz + iz] = 1;
+          }
+        }
+      }
+    }
+    // flood fill exterior empty cells from the grid boundary
+    var queue = new Int32Array(N);
+    var head = 0, tail = 0;
+    function pushCell(idx) {
+      if (mask[idx] === 0) { mask[idx] = 2; queue[tail++] = idx; }
+    }
+    for (var bx2 = 0; bx2 < nx; bx2++) for (var by2 = 0; by2 < ny; by2++) {
+      pushCell((bx2 * ny + by2) * nz);
+      pushCell((bx2 * ny + by2) * nz + nz - 1);
+    }
+    for (var bxx = 0; bxx < nx; bxx++) for (var bz2 = 0; bz2 < nz; bz2++) {
+      pushCell((bxx * ny) * nz + bz2);
+      pushCell((bxx * ny + ny - 1) * nz + bz2);
+    }
+    for (var byy = 0; byy < ny; byy++) for (var bz3 = 0; bz3 < nz; bz3++) {
+      pushCell(byy * nz + bz3);
+      pushCell(((nx - 1) * ny + byy) * nz + bz3);
+    }
+    while (head < tail) {
+      var cur = queue[head++];
+      var cz = cur % nz;
+      var cy = Math.floor(cur / nz) % ny;
+      var cx = Math.floor(cur / (nz * ny));
+      if (cx > 0) pushCell(cur - ny * nz);
+      if (cx < nx - 1) pushCell(cur + ny * nz);
+      if (cy > 0) pushCell(cur - nz);
+      if (cy < ny - 1) pushCell(cur + nz);
+      if (cz > 0) pushCell(cur - 1);
+      if (cz < nz - 1) pushCell(cur + 1);
+    }
+    // mask: 1 = solid, 2 = exterior air, 0 = interior solid
+    for (var i2 = 0; i2 < N; i2++) {
+      if (mask[i2] === 2) mask[i2] = 0; else mask[i2] = 1;
+    }
+    var INF = 1e12;
+    var dSolid = hairEdt3d([nx, ny, nz], function (i3) { return mask[i3] ? 0 : INF; });
+    var dAir = hairEdt3d([nx, ny, nz], function (i3) { return mask[i3] ? INF : 0; });
+    var sdf = new Float32Array(N);
+    var half = 0.5 * cell;
+    for (var i4 = 0; i4 < N; i4++) {
+      if (mask[i4]) {
+        var d = Math.sqrt(dAir[i4]) * cell - half;
+        sdf[i4] = -(d > 0 ? d : 0);
+      } else {
+        var d2 = Math.sqrt(dSolid[i4]) * cell - half;
+        sdf[i4] = d2 > 0 ? d2 : 0;
+      }
+    }
+    return { x0: x0, y0: y0, z0: z0, cell: cell, nx: nx, ny: ny, nz: nz, sdf: sdf };
+  }
+
+  // Query the rest-space SDF: returns true and writes the world-space push
+  // vector (into out) if p_rest is within margin of / inside the body.
+  function hairSdfPush(grid, pRest, margin, out) {
+    var nx = grid.nx, ny = grid.ny, nz = grid.nz, cell = grid.cell;
+    var ux = (pRest.x - grid.x0) / cell;
+    var uy = (pRest.y - grid.y0) / cell;
+    var uz = (pRest.z - grid.z0) / cell;
+    if (ux < 0 || uy < 0 || uz < 0 || ux > nx - 1 || uy > ny - 1 || uz > nz - 1) return false;
+    var ix = Math.floor(ux), iy = Math.floor(uy), iz = Math.floor(uz);
+    if (ix > nx - 2) ix = nx - 2;
+    if (iy > ny - 2) iy = ny - 2;
+    if (iz > nz - 2) iz = nz - 2;
+    var fx = ux - ix, fy = uy - iy, fz = uz - iz;
+    var s = grid.sdf, nynz = ny * nz, base = ix * nynz + iy * nz + iz;
+    var i000 = base, i100 = base + nynz;
+    var i010 = base + nz, i110 = base + nynz + nz;
+    var i001 = base + 1, i101 = base + nynz + 1;
+    var i011 = base + nz + 1, i111 = base + nynz + nz + 1;
+    var c000 = s[i000], c100 = s[i100], c010 = s[i010], c110 = s[i110];
+    var c001 = s[i001], c101 = s[i101], c011 = s[i011], c111 = s[i111];
+    var x00 = c000 + (c100 - c000) * fx, x10 = c010 + (c110 - c010) * fx;
+    var x01 = c001 + (c101 - c001) * fx, x11 = c011 + (c111 - c011) * fx;
+    var y0v = x00 + (x10 - x00) * fy, y1v = x01 + (x11 - x01) * fy;
+    var val = y0v + (y1v - y0v) * fz;
+    if (val >= margin) return false;
+    var gx = ((c100 - c000) * (1 - fy) * (1 - fz) + (c110 - c010) * fy * (1 - fz) +
+              (c101 - c001) * (1 - fy) * fz + (c111 - c011) * fy * fz) / cell;
+    var gy = ((c010 - c000) * (1 - fx) * (1 - fz) + (c110 - c100) * fx * (1 - fz) +
+              (c011 - c001) * (1 - fx) * fz + (c111 - c101) * fx * fz) / cell;
+    var gz = ((c001 - c000) * (1 - fx) * (1 - fy) + (c101 - c100) * fx * (1 - fy) +
+              (c011 - c010) * (1 - fx) * fy + (c111 - c110) * fx * fy) / cell;
+    var gl = Math.sqrt(gx * gx + gy * gy + gz * gz);
+    if (gl < 1e-7) return false;
+    var push = (margin - val) / gl;
+    out.set(gx * push, gy * push, gz * push);
+    return true;
+  }
+
   // Body colliders riding on the skeleton. Torso / shoulder / hip hulls are
   // fitted to the model's real clothed body meshes (material names Shoulders /
   // Torso / Hips) so hair is not shoved away from a slim body by an oversized
@@ -476,118 +717,86 @@
       var mid = (bones.lShldr.restP.x + bones.rShldr.restP.x) * 0.5;
       cx = chest ? (mid + chest.restP.x) * 0.5 : mid;
     }
-    var fit = { shZ: null, shR: null, chest: null, hip: null };
+    // Fit the torso/shoulders/hips against the real clothed body mesh as a
+    // voxel signed-distance field (anchored to chest / hip bones). Hair wraps
+    // around the true shoulder/chest silhouette instead of a fat capsule.
+    var fit = { clouds: [] };
     try {
-      var sy = chest ? chest.restP.y + 0.156 * scale : 0;
-      var shMinZ = Infinity, shMaxZ = -Infinity, shN = 0;
-      var cMin = [Infinity, Infinity, Infinity], cMax = [-Infinity, -Infinity, -Infinity], cN = 0;
-      var hMin = [Infinity, Infinity, Infinity], hMax = [-Infinity, -Infinity, -Infinity], hN = 0;
+      var upTris = [], lowTris = [];
       root.traverse(function (o) {
         if (!o.isMesh || !o.geometry || !o.material) return;
         if (o.userData && (o.userData.__mbOverlay || o.userData.__mbHair)) return;
         var mats = Array.isArray(o.material) ? o.material : [o.material];
         var mname = '';
         for (var mi = 0; mi < mats.length; mi++) mname += ' ' + ((mats[mi] && mats[mi].name) || '');
-        var cls = /shoulder/i.test(mname) ? 1 : (/torso/i.test(mname) ? 2 : (/hips/i.test(mname) ? 3 : 0));
-        if (!cls) return;
+        var isHips = /hips/i.test(mname);
+        if (!isHips && !/shoulder/i.test(mname) && !/torso/i.test(mname)) return;
         var pos = o.geometry.attributes && o.geometry.attributes.position;
         if (!pos || !pos.count) return;
+        var idx = o.geometry.index;
+        var triN = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+        if (triN <= 0) return;
         o.updateWorldMatrix(true, false);
         var mw = o.matrixWorld;
         var ident = mw && mw.elements[0] === 1 && mw.elements[5] === 1 && mw.elements[10] === 1 &&
           mw.elements[12] === 0 && mw.elements[13] === 0 && mw.elements[14] === 0;
-        var stride = pos.count > 20000 ? 2 : 1;
-        for (var i = 0; i < pos.count; i += stride) {
-          var vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
-          if (!ident) {
-            _hv1.set(vx, vy, vz).applyMatrix4(mw);
-            vx = _hv1.x; vy = _hv1.y; vz = _hv1.z;
-          }
-          if (cls === 1) {
-            if (vy >= sy - 0.06 * scale && vy <= sy + 0.06 * scale) {
-              if (vz < shMinZ) shMinZ = vz;
-              if (vz > shMaxZ) shMaxZ = vz;
-              shN++;
+        var out = isHips ? lowTris : upTris;
+        for (var t = 0; t < triN; t++) {
+          for (var k3 = 0; k3 < 3; k3++) {
+            var vi = idx ? idx.getX(t * 3 + k3) : (t * 3 + k3);
+            var vx = pos.getX(vi), vy = pos.getY(vi), vz = pos.getZ(vi);
+            if (!ident) {
+              _hv1.set(vx, vy, vz).applyMatrix4(mw);
+              vx = _hv1.x; vy = _hv1.y; vz = _hv1.z;
             }
-          } else if (cls === 2 && chest) {
-            if (vy >= chest.restP.y - 0.06 * scale && vy <= chest.restP.y + 0.17 * scale) {
-              if (vx < cMin[0]) cMin[0] = vx; if (vx > cMax[0]) cMax[0] = vx;
-              if (vy < cMin[1]) cMin[1] = vy; if (vy > cMax[1]) cMax[1] = vy;
-              if (vz < cMin[2]) cMin[2] = vz; if (vz > cMax[2]) cMax[2] = vz;
-              cN++;
-            }
-          } else if (cls === 3 && hip) {
-            if (vy >= hip.restP.y - 0.16 * scale && vy <= hip.restP.y + 0.06 * scale) {
-              if (vx < hMin[0]) hMin[0] = vx; if (vx > hMax[0]) hMax[0] = vx;
-              if (vy < hMin[1]) hMin[1] = vy; if (vy > hMax[1]) hMax[1] = vy;
-              if (vz < hMin[2]) hMin[2] = vz; if (vz > hMax[2]) hMax[2] = vz;
-              hN++;
-            }
+            out.push(vx, vy, vz);
           }
         }
       });
-      if (shN >= 50 && shMaxZ > shMinZ) {
-        fit.shZ = (shMinZ + shMaxZ) * 0.5;
-        fit.shR = Math.max(0.05 * scale, Math.min(0.125 * scale, (shMaxZ - shMinZ) * 0.5 * 1.05));
+      var sdfCell = 0.012 * scale, sdfPad = 0.05 * scale;
+      if (chest && upTris.length >= 900) {
+        var gUp = buildBodySdf(upTris, sdfCell, sdfPad);
+        if (gUp) {
+          addAnim(chest);
+          fit.clouds.push({ kind: 3, a: chest, grid: gUp, margin: 0.004 * scale });
+        }
       }
-      if (cN >= 200) {
-        var cr = [(cMax[0] - cMin[0]) * 0.5 * 1.03, (cMax[1] - cMin[1]) * 0.5 * 1.03, (cMax[2] - cMin[2]) * 0.5 * 1.03];
-        fit.chest = {
-          c: [(cMin[0] + cMax[0]) * 0.5, (cMin[1] + cMax[1]) * 0.5, (cMin[2] + cMax[2]) * 0.5],
-          r: [Math.max(0.07 * scale, Math.min(0.22 * scale, cr[0])),
-              Math.max(0.06 * scale, Math.min(0.20 * scale, cr[1])),
-              Math.max(0.07 * scale, Math.min(0.22 * scale, cr[2]))]
-        };
+      if (hip && lowTris.length >= 900) {
+        var gLow = buildBodySdf(lowTris, sdfCell, sdfPad);
+        if (gLow) {
+          addAnim(hip);
+          fit.clouds.push({ kind: 3, a: hip, grid: gLow, margin: 0.004 * scale });
+        }
       }
-      if (hN >= 200) {
-        var hr = [(hMax[0] - hMin[0]) * 0.5 * 1.03, (hMax[1] - hMin[1]) * 0.5 * 1.03, (hMax[2] - hMin[2]) * 0.5 * 1.03];
-        fit.hip = {
-          c: [(hMin[0] + hMax[0]) * 0.5, (hMin[1] + hMax[1]) * 0.5, (hMin[2] + hMax[2]) * 0.5],
-          r: [Math.max(0.07 * scale, Math.min(0.24 * scale, hr[0])),
-              Math.max(0.06 * scale, Math.min(0.20 * scale, hr[1])),
-              Math.max(0.07 * scale, Math.min(0.24 * scale, hr[2]))]
-        };
-      }
-    } catch (e) { /* fall back to generic hulls */ }
+    } catch (e) { fit.clouds = []; }
     addEllipsoid(head,
       new THREE.Vector3(hp.x, hp.y + 0.058 * scale, hp.z + 0.004 * scale),
       0.099 * scale, 0.105 * scale, 0.095 * scale);
-    if (chest) {
-      if (fit.chest) {
-        addEllipsoid(chest,
-          new THREE.Vector3(fit.chest.c[0], fit.chest.c[1], fit.chest.c[2]),
-          fit.chest.r[0], fit.chest.r[1], fit.chest.r[2]);
-      } else {
+    if (!fit.clouds.length) {
+      // Fallback when the body meshes are unavailable: generic capsules.
+      if (chest) {
         addCapsule(chest,
           new THREE.Vector3(cx, chest.restP.y - 0.056 * scale, chest.restP.z + 0.029 * scale),
           chest,
           new THREE.Vector3(cx, chest.restP.y + 0.139 * scale, chest.restP.z + 0.029 * scale),
           0.148 * scale);
+        if (bones.lShldr && bones.rShldr) {
+          var cyf = chest.restP.y + 0.156 * scale;
+          addCapsule(chest,
+            new THREE.Vector3(bones.rShldr.restP.x, cyf, chest.restP.z - 0.011 * scale),
+            chest,
+            new THREE.Vector3(bones.lShldr.restP.x, cyf, chest.restP.z - 0.011 * scale),
+            0.133 * scale);
+        }
       }
-      if (bones.lShldr && bones.rShldr) {
-        var sy2 = chest.restP.y + 0.156 * scale;
-        var sz2 = fit.shZ != null ? fit.shZ : chest.restP.z - 0.011 * scale;
-        var sr2 = fit.shR != null ? fit.shR : 0.133 * scale;
-        addCapsule(chest,
-          new THREE.Vector3(bones.rShldr.restP.x, sy2, sz2),
-          chest,
-          new THREE.Vector3(bones.lShldr.restP.x, sy2, sz2),
-          sr2);
-      }
-    }
-    if (hip) {
-      if (chest) {
-        addCapsule(hip,
-          new THREE.Vector3(cx, hip.restP.y - 0.014 * scale, chest.restP.z + 0.029 * scale),
-          chest,
-          new THREE.Vector3(cx, chest.restP.y - 0.036 * scale, chest.restP.z + 0.029 * scale),
-          0.12 * scale);
-      }
-      if (fit.hip) {
-        addEllipsoid(hip,
-          new THREE.Vector3(fit.hip.c[0], fit.hip.c[1], fit.hip.c[2]),
-          fit.hip.r[0], fit.hip.r[1], fit.hip.r[2]);
-      } else {
+      if (hip) {
+        if (chest) {
+          addCapsule(hip,
+            new THREE.Vector3(cx, hip.restP.y - 0.014 * scale, chest.restP.z + 0.029 * scale),
+            chest,
+            new THREE.Vector3(cx, chest.restP.y - 0.036 * scale, chest.restP.z + 0.029 * scale),
+            0.12 * scale);
+        }
         addCapsule(hip,
           new THREE.Vector3(cx, hip.restP.y - 0.079 * scale, hip.restP.z - 0.017 * scale),
           hip,
@@ -604,16 +813,17 @@
     armCapsule('rForeArm', 'rHand', 0.048);
     // Skin margin so ribbons do not visibly clip into the body at rest.
     var pad = 0.012 * scale;
+    var padBody = 0.008 * scale;
     for (var pc = 0; pc < cols.length; pc++) {
       var pcol = cols[pc];
       if (pcol.kind === 2) {
-        pcol.rx += pad; pcol.ry += pad; pcol.rz += pad;
+        pcol.rx += padBody; pcol.ry += padBody; pcol.rz += padBody;
         pcol.r = Math.min(pcol.rx, pcol.ry, pcol.rz);
       } else {
         pcol.r += pad;
       }
     }
-    return { cols: cols, animBones: animBones, scale: scale };
+    return { cols: cols, animBones: animBones, scale: scale, clouds: fit.clouds };
   }
 
   function hairCollidePoint(p, hs, ch, j, acc) {
@@ -662,6 +872,18 @@
           }
         }
       }
+      var clouds = hs.clouds;
+      if (clouds && clouds.length) {
+        for (var cl = 0; cl < clouds.length; cl++) {
+          var cld = clouds[cl], ca = cld.a;
+          _hv4.copy(p).sub(ca.obj.position).applyQuaternion(ca.invDq).add(ca.restP);
+          if (hairSdfPush(cld.grid, _hv4, cld.margin, _hSdfPush)) {
+            _hSdfPush.applyQuaternion(ca.dq);
+            p.add(_hSdfPush);
+            moved = true;
+          }
+        }
+      }
       if (!moved) break;
     }
     if (acc) {
@@ -686,6 +908,70 @@
       }
     }
     for (j = 1; j < n; j++) hairCollidePoint(ch.cur[j], hs, ch, j);
+  }
+
+  // Cosserat-rod-like bending stiffness: project the curvature vector
+  // (t[i] - t[i-1]) of every interior joint toward the rest curvature
+  // rotated with the head, using a mass-weighted 3x3 linear solve. This
+  // small bending rigidity gives the chain a snap-through barrier so a lock
+  // balanced on a shoulder/collider no longer flips between left and right
+  // sides when the root moves a few millimetres (visible as flicker).
+  function hairSolveBending(ch, qd, alpha) {
+    var n = ch.rest.length;
+    if (n < 3) return;
+    var cur = ch.cur, seg = ch.seg;
+    for (var i = 1; i < n - 1; i++) {
+      var p1 = cur[i - 1], p2 = cur[i], p3 = cur[i + 1];
+      var ax = p2.x - p1.x, ay = p2.y - p1.y, az = p2.z - p1.z;
+      var bx = p3.x - p2.x, by = p3.y - p2.y, bz = p3.z - p2.z;
+      var l1 = Math.sqrt(ax * ax + ay * ay + az * az);
+      var l2 = Math.sqrt(bx * bx + by * by + bz * bz);
+      if (l1 < 1e-7 || l2 < 1e-7) continue;
+      var t1x = ax / l1, t1y = ay / l1, t1z = az / l1;
+      var t2x = bx / l2, t2y = by / l2, t2z = bz / l2;
+      var sd1 = seg[i - 1].tdir, sd2 = seg[i].tdir;
+      var cx = (t2x - t1x) - (sd2.x - sd1.x);
+      var cy = (t2y - t1y) - (sd2.y - sd1.y);
+      var cz = (t2z - t1z) - (sd2.z - sd1.z);
+      if (cx * cx + cy * cy + cz * cz < 1e-12) continue;
+      var w1 = i - 1 === 0 ? 0 : 1, w2 = 1, w3 = 1;
+      var c12 = t1x * t2x + t1y * t2y + t1z * t2z;
+      var k1 = (w1 + w2) / (l1 * l1);
+      var k2 = (w3 + w2) / (l2 * l2);
+      var kA = w2 / (l1 * l2);
+      // M = k1*P1 + k2*P2 + kA*(P1P2+P2P1), P = I - t t^T
+      var m00 = k1 * (1 - t1x * t1x) + k2 * (1 - t2x * t2x) +
+        kA * (2 * (1 - t1x * t1x - t2x * t2x) + 2 * c12 * t1x * t2x) + 1e-6;
+      var m01 = -k1 * t1x * t1y - k2 * t2x * t2y +
+        kA * (2 * (-t1x * t1y - t2x * t2y) + c12 * (t1x * t2y + t2x * t1y));
+      var m02 = -k1 * t1x * t1z - k2 * t2x * t2z +
+        kA * (2 * (-t1x * t1z - t2x * t2z) + c12 * (t1x * t2z + t2x * t1z));
+      var m11 = k1 * (1 - t1y * t1y) + k2 * (1 - t2y * t2y) +
+        kA * (2 * (1 - t1y * t1y - t2y * t2y) + 2 * c12 * t1y * t2y) + 1e-6;
+      var m12 = -k1 * t1y * t1z - k2 * t2y * t2z +
+        kA * (2 * (-t1y * t1z - t2y * t2z) + c12 * (t1y * t2z + t2y * t1z));
+      var m22 = k1 * (1 - t1z * t1z) + k2 * (1 - t2z * t2z) +
+        kA * (2 * (1 - t1z * t1z - t2z * t2z) + 2 * c12 * t1z * t2z) + 1e-6;
+      var i00 = m11 * m22 - m12 * m12;
+      var i01 = -(m01 * m22 - m12 * m02);
+      var i02 = m01 * m12 - m11 * m02;
+      var i11 = m00 * m22 - m02 * m02;
+      var i12 = -(m00 * m12 - m01 * m02);
+      var i22 = m00 * m11 - m01 * m01;
+      var det = m00 * i00 + m01 * i01 + m02 * i02;
+      if (Math.abs(det) < 1e-12) continue;
+      var rx = -cx, ry = -cy, rz = -cz;
+      var lamx = (i00 * rx + i01 * ry + i02 * rz) / det;
+      var lamy = (i01 * rx + i11 * ry + i12 * rz) / det;
+      var lamz = (i02 * rx + i12 * ry + i22 * rz) / det;
+      var d1 = t1x * lamx + t1y * lamy + t1z * lamz;
+      var d2 = t2x * lamx + t2y * lamy + t2z * lamz;
+      var vx = (lamx - t1x * d1) / l1, vy = (lamy - t1y * d1) / l1, vz = (lamz - t1z * d1) / l1;
+      var ux = (lamx - t2x * d2) / l2, uy = (lamy - t2y * d2) / l2, uz = (lamz - t2z * d2) / l2;
+      p1.x += w1 * vx * alpha; p1.y += w1 * vy * alpha; p1.z += w1 * vz * alpha;
+      p2.x -= w2 * (ux + vx) * alpha; p2.y -= w2 * (uy + vy) * alpha; p2.z -= w2 * (uz + vz) * alpha;
+      p3.x += w3 * ux * alpha; p3.y += w3 * uy * alpha; p3.z += w3 * uz * alpha;
+    }
   }
 
   // Distance-constraint solve for one chain: linearized SHAKE projection
@@ -911,6 +1197,7 @@
       headRestQ: headRestQ,
       invHeadRestQ: headRestQ.clone().invert(),
       colliders: built.cols,
+      clouds: built.clouds || [],
       animBones: built.animBones,
       scale: built.scale,
       qd: new THREE.Quaternion(),
@@ -1017,7 +1304,11 @@
       var gChain = styled ? 0.10 : 1.0;
       // Very short locks (bangs) hold their style more firmly than medium
       // side locks but still sway with inertia.
-      var kFloor = styled ? (ch.totalLen < 0.16 ? 0.72 : 0.55) : 0;
+      // All simulated locks keep a small baseline shape stiffness (Cosserat
+      // rod-like bending rigidity); without any bending resistance a chain
+      // balanced on a shoulder/collider snaps between left/right sides as the
+      // root moves a few millimetres, reading as constant flicker.
+      var kFloor = styled ? (ch.totalLen < 0.16 ? 0.72 : 0.55) : 0.12;
       var kIntChain = styled ? Math.min(0.6, kInt * 1.6 + 0.08) : kInt;
       var gAccC = gAcc * gChain;
       var cur = ch.cur, prev = ch.prev, seg = ch.seg, push = ch.push, vel = ch.vel;
@@ -1071,6 +1362,9 @@
           cur[j2].lerp(_hv2, alpha);
         }
       }
+      // --- 2b. bending stiffness (Cosserat-rod-like curvature constraint) ---
+      var bendA = 1 - Math.exp(-HAIR_BEND_RATE * h);
+      hairSolveBending(ch, qd, bendA);
       // --- 3. constraints: body colliders + exact segment lengths -----------
       for (var it = 0; it < 3; it++) {
         for (var j3 = 1; j3 < n; j3++) {
