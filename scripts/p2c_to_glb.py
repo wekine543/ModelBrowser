@@ -1354,45 +1354,92 @@ def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror,
     chain_members = [[] for _ in range(chain_count)]
     for wi, ci in enumerate(chain_assign):
         chain_members[ci].append(wi)
+    # Strand arc lengths: a cluster can mix shoulder-length and long locks.
+    # Averaging strand points at the same normalised index u collapsed every
+    # chain to the average (short) length, leaving the bottom ~12-15 cm of the
+    # visible long hair with NO joints of its own (it was skinned rigidly to
+    # the last 1-2 bones, so it stuck out stiffly and could not drape over the
+    # shoulder). Instead build the centreline by absolute arc distance up to
+    # the longest strand in the cluster: joints then cover the whole visible
+    # hair, and weights map each vertex to the bone at its own arc position.
+    def _poly_len(pts):
+        return sum(math.dist(pts[k], pts[k + 1]) for k in range(len(pts) - 1)) if len(pts) > 1 else 0.0
+
+    def _pt_at_arc(pts, s):
+        if not pts:
+            return (0.0, 0.0, 0.0)
+        acc = 0.0
+        for i in range(len(pts) - 1):
+            a = pts[i]
+            b = pts[i + 1]
+            d = math.dist(a, b)
+            if acc + d >= s and d > 1e-12:
+                t = (s - acc) / d
+                return (a[0] + (b[0] - a[0]) * t,
+                        a[1] + (b[1] - a[1]) * t,
+                        a[2] + (b[2] - a[2]) * t)
+            acc += d
+        return pts[-1]
+
+    work_len = [_poly_len(pts_w) for pts_w in work_rp]
     chain_joints = []
+    chain_lens = []
     for ci in range(chain_count):
         mem = chain_members[ci]
-        inv = 1.0 / max(1, len(mem))
-        avg = []
-        for k in range(N):
+        lens = sorted(work_len[wi] for wi in mem)
+        if not lens:
+            chain_joints.append([(0.0, 0.0, 0.0)] * B)
+            chain_lens.append(0.0)
+            continue
+        # cover the longest locks (ignore only a tiny top-end outlier by
+        # using max directly: missing tail bones is far worse than a slightly
+        # long chain for the few short strands, which now bind to intermediate
+        # bones by arc length)
+        Lmax = lens[-1]
+        cj = []
+        for b in range(B):
+            s = Lmax * (b / (B - 1) if B > 1 else 0.0)
             ax = ay = az = 0.0
+            cnt = 0
             for wi in mem:
-                q = work_rp[wi][k]
+                pts = work_rp[wi]
+                L = work_len[wi]
+                if L < 1e-9 or len(pts) < 2:
+                    continue
+                if s <= L:
+                    q = _pt_at_arc(pts, s)
+                else:
+                    # Short strands are extended smoothly along their last
+                    # tangent instead of being dropped from the average: a
+                    # hard cutoff (only the longest strand contributing at the
+                    # tail) made the averaged centreline jump sideways/back and
+                    # produced 100deg+ zigzags in the last chain joints.
+                    a = pts[-2]
+                    e = pts[-1]
+                    d = math.dist(a, e)
+                    if d > 1e-9:
+                        tx, ty, tz = (e[0] - a[0]) / d, (e[1] - a[1]) / d, (e[2] - a[2]) / d
+                    else:
+                        tx = ty = 0.0
+                        tz = 0.0
+                    ext = s - L
+                    q = (e[0] + tx * ext, e[1] + ty * ext, e[2] + tz * ext)
                 ax += q[0]
                 ay += q[1]
                 az += q[2]
-            avg.append((ax * inv, ay * inv, az * inv))
-        chain_joints.append(_resample_chain_joints(avg, B))
+                cnt += 1
+            if cnt > 0:
+                cj.append((ax / cnt, ay / cnt, az / cnt))
+            elif cj:
+                cj.append(cj[-1])
+            else:
+                cj.append((0.0, 0.0, 0.0))
+        chain_joints.append(cj)
+        chain_lens.append(_poly_len(cj))
     chain_joints_export = [[[q[0] * sx, q[1], q[2]] for q in cj] for cj in chain_joints]
     hair_joints_arr = array.array('H')
     hair_weights_arr = bytearray()
-    chain_wtable = []
-    for ci in range(chain_count):
-        table = []
-        for k in range(N):
-            u = k / (N - 1) if N > 1 else 0.0
-            f = u * (B - 1)
-            b0 = int(f)
-            if b0 < 0:
-                b0 = 0
-            elif b0 > B - 2:
-                b0 = B - 2
-            b1 = b0 + 1
-            w1b = int(round((f - b0) * 255.0))
-            if w1b < 0:
-                w1b = 0
-            elif w1b > 255:
-                w1b = 255
-            if b1 == b0:
-                w1b = 0
-            w0b = 255 - w1b
-            table.append((ci * B + b0, ci * B + b1, w0b, w1b))
-        chain_wtable.append(table)
+    chain_wtable = None  # weights are now computed per strand from arc length
 
     for s in range(len(work)):
         presampled, pts, cols, strand_spread, root_rad, dom_pts = work[s]
@@ -1516,9 +1563,31 @@ def _build_hair_blob(h, hi, mt, me, density, points, width_m, mirror,
                 g = int(max(0, min(255, round(c[1] * shade * 255))))
                 b = int(max(0, min(255, round(c[2] * shade * 255))))
                 col += bytes((r, g, b, 255, r, g, b, 255))
-            if wtable is not None:
+            cid_w = chain_id if chain_id < chain_count else 0
+            Lc_w = chain_lens[cid_w] if cid_w < len(chain_lens) else 0.0
+            Ls_w = work_len[s] if s < len(work_len) else 0.0
+            if Lc_w > 1e-6:
+                base_b = cid_w * B
                 for k in range(N):
-                    jb0, jb1, w0b, w1b = wtable[k]
+                    sk = (k / (N - 1) if N > 1 else 0.0) * Ls_w
+                    u_w = max(0.0, min(1.0, sk / Lc_w))
+                    f = u_w * (B - 1)
+                    b0 = int(f)
+                    if b0 < 0:
+                        b0 = 0
+                    elif b0 > B - 2:
+                        b0 = B - 2
+                    b1 = b0 + 1
+                    w1b = int(round((f - b0) * 255.0))
+                    if w1b < 0:
+                        w1b = 0
+                    elif w1b > 255:
+                        w1b = 255
+                    if b1 == b0:
+                        w1b = 0
+                    w0b = 255 - w1b
+                    jb0 = base_b + b0
+                    jb1 = base_b + b1
                     hair_joints_arr.extend((jb0, jb1, 0, 0, jb0, jb1, 0, 0))
                     hair_weights_arr.extend((w0b, w1b, 0, 0, w0b, w1b, 0, 0))
             for k in range(N):

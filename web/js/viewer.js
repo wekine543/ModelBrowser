@@ -399,6 +399,7 @@
   var _hc1 = new THREE.Vector3();
   var _hSdfPush = new THREE.Vector3();
   var _hPre = new THREE.Vector3();
+  var _hqc = new THREE.Quaternion();
   var _hq1 = new THREE.Quaternion();
   var _hq2 = new THREE.Quaternion();
   var _hqW = new THREE.Quaternion();
@@ -726,91 +727,131 @@
       var mid = (bones.lShldr.restP.x + bones.rShldr.restP.x) * 0.5;
       cx = chest ? (mid + chest.restP.x) * 0.5 : mid;
     }
-    // Bake ONLY the Torso cloth (predominantly chest-weighted) into a
-    // chest-anchored SDF. Shoulders and Hips are excluded: they are skinned
-    // to arm / leg / collar bones and must move with those bones.
-    var fit = { clouds: [] };
+    // Cloth collision: ONE smooth rest-space voxel SDF of the whole garment
+    // (Torso + Shoulders + Hips). Anchoring it rigidly to chest/hip was wrong
+    // (shoulders are skinned to collar/arm bones, hips to pelvis/thighs), and
+    // splitting the cloth into per-bone SDF chunks created open patch edges
+    // whose distance-field creases pinned hair into sharp folds. Instead the
+    // SDF stays in one smooth rest space and each hair joint is mapped through
+    // the transform of the cloth bone it lies on (nearest skinned cloth vertex
+    // at rest), so shoulder locks follow the shoulder, back locks follow the
+    // chest, and the field never has chunk seams.
+    var fit = { clouds: [], samples: [] };
     try {
-      var torsoDirTris = [];
+      var bodyTris = [];
+      var samples = [];
       root.traverse(function (o) {
         if (!o.isMesh || !o.geometry || !o.material) return;
         if (o.userData && (o.userData.__mbOverlay || o.userData.__mbHair)) return;
         var mats = Array.isArray(o.material) ? o.material : [o.material];
         var mname = '';
         for (var mi = 0; mi < mats.length; mi++) mname += ' ' + ((mats[mi] && mats[mi].name) || '');
-        if (!/torso/i.test(mname) || /shoulder|hips/i.test(mname)) return;
+        if (!/torso|shoulder|hips/i.test(mname)) return;
         var pos = o.geometry.attributes && o.geometry.attributes.position;
         if (!pos || !pos.count) return;
         var idx = o.geometry.index;
         var triN = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
         if (triN <= 0) return;
+        var skinIdx = o.geometry.attributes.skinIndex;
+        var skinW = o.geometry.attributes.skinWeight;
+        var skel = o.skeleton && o.skeleton.bones ? o.skeleton.bones : null;
+        var jointNames = null;
+        if (skinIdx && skinW && skel) {
+          jointNames = [];
+          for (var ji = 0; ji < skel.length; ji++) jointNames.push(skel[ji] ? skel[ji].name : '');
+        }
+        var fallbackBone = /hips/i.test(mname) ? 'hip' : 'chest';
         o.updateWorldMatrix(true, false);
         var mw = o.matrixWorld;
         var ident = mw && mw.elements[0] === 1 && mw.elements[5] === 1 && mw.elements[10] === 1 &&
           mw.elements[12] === 0 && mw.elements[13] === 0 && mw.elements[14] === 0;
+        var wNorm = 1;
+        if (skinW && skinW.normalized) {
+          var arrW = skinW.array;
+          wNorm = (arrW instanceof Uint8Array) ? 255 : ((arrW instanceof Uint16Array) ? 65535 : 1);
+        }
+        function vPos(vi, out) {
+          var vx = pos.getX(vi), vy = pos.getY(vi), vz = pos.getZ(vi);
+          if (!ident) {
+            _hv1.set(vx, vy, vz).applyMatrix4(mw);
+            vx = _hv1.x; vy = _hv1.y; vz = _hv1.z;
+          }
+          out[0] = vx; out[1] = vy; out[2] = vz;
+        }
+        var vp = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
         for (var t = 0; t < triN; t++) {
           for (var k3 = 0; k3 < 3; k3++) {
             var vi = idx ? idx.getX(t * 3 + k3) : (t * 3 + k3);
-            var vx = pos.getX(vi), vy = pos.getY(vi), vz = pos.getZ(vi);
-            if (!ident) {
-              _hv1.set(vx, vy, vz).applyMatrix4(mw);
-              vx = _hv1.x; vy = _hv1.y; vz = _hv1.z;
-            }
-            torsoDirTris.push(vx, vy, vz);
+            vPos(vi, vp[k3]);
+            bodyTris.push(vp[k3][0], vp[k3][1], vp[k3][2]);
           }
+        }
+        // Anchor samples: every 3rd vertex with its dominant skinned bone.
+        for (var sv = 0; sv < pos.count; sv += 3) {
+          var anchorBone = null;
+          if (jointNames) {
+            var bw = 0, bestW = 0, bestJ = -1;
+            for (var qi = 0; qi < 4; qi++) {
+              var wv = skinW.getX(sv * 4 + qi) / wNorm;
+              if (wv > bestW) { bestW = wv; bestJ = skinIdx.getX(sv * 4 + qi); }
+            }
+            if (bestJ >= 0) anchorBone = jointNames[bestJ];
+          }
+          if (!anchorBone || !bones[anchorBone]) anchorBone = fallbackBone;
+          if (!bones[anchorBone]) continue;
+          vPos(sv, vp[0]);
+          samples.push({ x: vp[0][0], y: vp[0][1], z: vp[0][2], b: bones[anchorBone] });
         }
       });
       var sdfCell = 0.012 * scale, sdfPad = 0.05 * scale;
-      if (chest && torsoDirTris.length >= 900) {
-        var gTorso = buildBodySdf(torsoDirTris, sdfCell, sdfPad);
-        if (gTorso) {
-          addAnim(chest);
-          fit.clouds.push({ kind: 3, a: chest, grid: gTorso, margin: 0.004 * scale });
-        }
+      if (bodyTris.length >= 900) {
+        var gBody = buildBodySdf(bodyTris, sdfCell, sdfPad);
+        if (gBody) fit.clouds.push({ grid: gBody, margin: 0.004 * scale });
       }
-    } catch (e) { fit.clouds = []; }
+      fit.samples = samples;
+      for (var bka in bones) addAnim(bones[bka]);
+    } catch (e) { fit.clouds = []; fit.samples = []; }
+    var fitSamples = fit.samples;
+    var fitClouds = fit.clouds;
+    fit = { clouds: fitClouds, samples: fitSamples };
     addEllipsoid(head,
       new THREE.Vector3(hp.x, hp.y + 0.058 * scale, hp.z + 0.004 * scale),
       0.099 * scale, 0.105 * scale, 0.095 * scale);
-    if (!fit.clouds.length && chest) {
-      // Fallback when the Torso mesh is unavailable: generic chest capsule.
-      addCapsule(chest,
-        new THREE.Vector3(cx, chest.restP.y - 0.056 * scale, chest.restP.z + 0.029 * scale),
-        chest,
-        new THREE.Vector3(cx, chest.restP.y + 0.139 * scale, chest.restP.z + 0.029 * scale),
-        0.148 * scale);
-    }
-    if (hip) {
+    if (!fit.clouds.length) {
+      // Fallback when no skinned cloth meshes are available: generic capsules.
       if (chest) {
-        addCapsule(hip,
-          new THREE.Vector3(cx, hip.restP.y - 0.014 * scale, chest.restP.z + 0.029 * scale),
+        addCapsule(chest,
+          new THREE.Vector3(cx, chest.restP.y - 0.056 * scale, chest.restP.z + 0.029 * scale),
           chest,
-          new THREE.Vector3(cx, chest.restP.y - 0.036 * scale, chest.restP.z + 0.029 * scale),
-          0.12 * scale);
+          new THREE.Vector3(cx, chest.restP.y + 0.139 * scale, chest.restP.z + 0.029 * scale),
+          0.148 * scale);
       }
-      addCapsule(hip,
-        new THREE.Vector3(cx, hip.restP.y - 0.079 * scale, hip.restP.z - 0.017 * scale),
-        hip,
-        new THREE.Vector3(cx, hip.restP.y + 0.026 * scale, hip.restP.z + 0.003 * scale),
-        0.15 * scale);
+      if (hip) {
+        if (chest) {
+          addCapsule(hip,
+            new THREE.Vector3(cx, hip.restP.y - 0.014 * scale, chest.restP.z + 0.029 * scale),
+            chest,
+            new THREE.Vector3(cx, chest.restP.y - 0.036 * scale, chest.restP.z + 0.029 * scale),
+            0.12 * scale);
+        }
+        addCapsule(hip,
+          new THREE.Vector3(cx, hip.restP.y - 0.079 * scale, hip.restP.z - 0.017 * scale),
+          hip,
+          new THREE.Vector3(cx, hip.restP.y + 0.026 * scale, hip.restP.z + 0.003 * scale),
+          0.15 * scale);
+      }
     }
-    // Shoulder / sleeve / arm volumes follow the real arm bones. Radii are
-    // fitted to the Shoulders cloth mesh (distance p50~4.6cm, p90~5.6cm,
-    // max~7cm from the shoulder->elbow line). Collar->shoulder capsules cover
-    // the trapezius / sleeve top that used to be wrongly baked into the
-    // chest-rigid SDF.
+    // Arms (skin below the sleeves): bone-following capsules.
     function armCapsule(a, b, r) {
       if (bones[a] && bones[b]) addCapsule(bones[a], bones[a].restP.clone(), bones[b], bones[b].restP.clone(), r * scale);
     }
-    armCapsule('lCollar', 'lShldr', 0.050);
-    armCapsule('rCollar', 'rShldr', 0.050);
-    armCapsule('lShldr', 'lForeArm', 0.058);
-    armCapsule('rShldr', 'rForeArm', 0.058);
-    armCapsule('lForeArm', 'lHand', 0.048);
-    armCapsule('rForeArm', 'rHand', 0.048);
+    armCapsule('lShldr', 'lForeArm', 0.048);
+    armCapsule('rShldr', 'rForeArm', 0.048);
+    armCapsule('lForeArm', 'lHand', 0.040);
+    armCapsule('rForeArm', 'rHand', 0.040);
     // Skin margin so ribbons do not visibly clip into the body at rest.
-    var pad = 0.012 * scale;
-    var padBody = 0.008 * scale;
+    var pad = 0.005 * scale;
+    var padBody = 0.005 * scale;
     for (var pc = 0; pc < cols.length; pc++) {
       var pcol = cols[pc];
       if (pcol.kind === 2) {
@@ -820,7 +861,7 @@
         pcol.r += pad;
       }
     }
-    return { cols: cols, animBones: animBones, scale: scale, clouds: fit.clouds };
+    return { cols: cols, animBones: animBones, scale: scale, clouds: fit.clouds, samples: fit.samples };
   }
 
   function hairCollidePoint(p, hs, ch, j, acc) {
@@ -872,10 +913,14 @@
       var clouds = hs.clouds;
       if (clouds && clouds.length) {
         for (var cl = 0; cl < clouds.length; cl++) {
-          var cld = clouds[cl], ca = cld.a;
-          _hv4.copy(p).sub(ca.obj.position).applyQuaternion(ca.invDq).add(ca.restP);
+          var cld = clouds[cl];
+          var ca = ch.cloudAnchor ? ch.cloudAnchor[j] : null;
+          if (!ca) ca = hs.cloudFallback || null;
+          if (!ca) continue;
+          _hqc.copy(ca.obj.quaternion).invert();
+          _hv4.copy(p).sub(ca.obj.position).applyQuaternion(_hqc);
           if (hairSdfPush(cld.grid, _hv4, cld.margin, _hSdfPush)) {
-            _hSdfPush.applyQuaternion(ca.dq);
+            _hSdfPush.applyQuaternion(ca.obj.quaternion);
             p.add(_hSdfPush);
             moved = true;
           }
@@ -1081,7 +1126,7 @@
     } catch (e) { mbHair = null; }
     if (!mbHair || !Array.isArray(mbHair.chains) || !mbHair.chains.length) return;
     var boneRecs = {};
-    var boneNames = ['head', 'chest', 'hip', 'neck', 'lCollar', 'rCollar', 'lShldr', 'rShldr', 'lForeArm', 'rForeArm', 'lHand', 'rHand'];
+    var boneNames = ['head', 'chest', 'hip', 'neck', 'lCollar', 'rCollar', 'lShldr', 'rShldr', 'lForeArm', 'rForeArm', 'lHand', 'rHand', 'lPectoral', 'rPectoral', 'abdomen', 'abdomen2', 'pelvis', 'lThigh', 'rThigh'];
     for (var bi = 0; bi < boneNames.length; bi++) {
       var bo = model.getObjectByName(boneNames[bi]);
       if (bo) boneRecs[boneNames[bi]] = hairBoneRecord(bo);
@@ -1187,15 +1232,40 @@
           // back) is NOT pushed out at rest and the authored shape is kept;
           // moving deeper than the rest depth is still blocked, avoiding
           // penetration while contacts bend only the lower part of the lock.
+          // Full radius for joints whose rest position is outside the hull,
+          // and skip the hull entirely for joints already embedded at rest.
+          // (The old per-joint "shrink radius to rest clearance" produced a
+          // funnel-shaped collision surface along the chain that wedged and
+          // folded locks resting beside the shoulder/arm.)
           if (col2.kind === 2) {
-            rr.push(Math.max(0, Math.min(1, restNorm(ch.rest[j2], col2) - 0.015)));
+            rr.push(restNorm(ch.rest[j2], col2) >= 0.985 ? 1 : 0);
           } else {
-            rr.push(Math.max(0, Math.min(col2.r, restSegDist(ch.rest[j2], col2) - HAIR_SKIN)));
+            rr.push(restSegDist(ch.rest[j2], col2) >= col2.r - 0.006 * built.scale ? col2.r : 0);
           }
         }
         reff.push(rr);
       }
       ch.reff = reff;
+    }
+    // Nearest skinned cloth bone per hair joint (fixed at rest) for mapping
+    // the joint into the smooth rest-space body SDF.
+    var cloudFallback = boneRecs.chest || boneRecs.hip || headRec;
+    if (built.samples && built.samples.length) {
+      var smp = built.samples;
+      for (var ca_i = 0; ca_i < chains.length; ca_i++) {
+        var cha = chains[ca_i], anc = [];
+        for (var ja = 0; ja < cha.rest.length; ja++) {
+          var rp = cha.rest[ja], bestB = null, bd = 1e18;
+          for (var sa = 0; sa < smp.length; sa++) {
+            var spt = smp[sa];
+            var dxa = rp.x - spt.x, dya = rp.y - spt.y, dza = rp.z - spt.z;
+            var dda = dxa * dxa + dya * dya + dza * dza;
+            if (dda < bd) { bd = dda; bestB = spt.b; }
+          }
+          anc.push(bestB || cloudFallback);
+        }
+        cha.cloudAnchor = anc;
+      }
     }
     hairSystem = {
       chains: chains,
@@ -1205,6 +1275,7 @@
       invHeadRestQ: headRestQ.clone().invert(),
       colliders: built.cols,
       clouds: built.clouds || [],
+      cloudFallback: cloudFallback,
       animBones: built.animBones,
       scale: built.scale,
       qd: new THREE.Quaternion(),
