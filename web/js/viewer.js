@@ -422,9 +422,11 @@
     return Math.max(1, hairSliderMax.curve || 100);
   }
   function hairCurvePrep() {
-    var n = HAIR_CURVE_N, h = 1 / (n - 1), mx = hairCurveMax();
+    var n = HAIR_CURVE_N, h = 1 / (n - 1);
     var v = [], d = [], m = [];
-    for (var i = 0; i < n; i++) v.push(Math.max(0, Math.min(1, hairCfg.curve[i] / mx)));
+    // 100% is full rigidity (the x2 range expansion only allows values above
+    // 100%, which stay clamped at full stiffness like the old sliders).
+    for (var i = 0; i < n; i++) v.push(Math.max(0, Math.min(1, hairCfg.curve[i] * 0.01)));
     for (var i2 = 0; i2 < n - 1; i2++) d.push((v[i2 + 1] - v[i2]) / h);
     m[0] = d[0]; m[n - 1] = d[n - 2];
     for (var i3 = 1; i3 < n - 1; i3++) {
@@ -443,6 +445,28 @@
     var val = (2 * t3 - 3 * t2 + 1) * prep.v[i] + (t3 - 2 * t2 + t) * h * prep.m[i] +
       (-2 * t3 + 3 * t2) * prep.v[i + 1] + (t3 - t2) * h * prep.m[i + 1];
     return val < 0 ? 0 : (val > 1 ? 1 : val);
+  }
+  // Per-chain stiffness profile + hard-lock mask: joints whose curve value
+  // reaches 100% (and the pinned root) are treated as truly rigid -- zero
+  // inverse mass in the length solver, zero bending weight, no gravity /
+  // inertia integration and no collision push. A plateau at 100% near the
+  // root therefore stays exactly in the authored pose rotated with the head,
+  // completely unaffected by the physics of the lower (softer) segments.
+  function hairLockMask(ch, curvePrep) {
+    var n = ch.rest.length;
+    if (!ch.lockM || ch.lockM.length !== n) {
+      ch.lockM = new Uint8Array(n);
+      ch.skProf = new Float32Array(n);
+    }
+    var lm = ch.lockM, sp = ch.skProf;
+    lm[0] = 1;
+    sp[0] = 1;
+    for (var j = 1; j < n; j++) {
+      var sk = hairCurveEval(curvePrep, j / (n - 1));
+      sp[j] = sk;
+      lm[j] = sk >= 0.999 ? 1 : 0;
+    }
+    return lm;
   }
   function hairCurveFmt(v) {
     v = Math.round(v * 10) / 10;
@@ -997,10 +1021,12 @@
   // Collision-only relaxation for styled chains and for physics-off poses.
   function hairProjectChain(hs, ch) {
     var n = ch.rest.length;
+    var lm = ch.lockM;
     var pass, j;
     for (pass = 0; pass < 2; pass++) {
-      for (j = 1; j < n; j++) hairCollidePoint(ch.cur[j], hs, ch, j);
+      for (j = 1; j < n; j++) if (!lm || !lm[j]) hairCollidePoint(ch.cur[j], hs, ch, j);
       for (j = 1; j < n; j++) {
+        if (lm && lm[j]) continue;
         _hv1.copy(ch.cur[j]).sub(ch.cur[j - 1]);
         var dl = _hv1.length();
         if (dl > 1e-9) _hv1.multiplyScalar(1 / dl);
@@ -1008,7 +1034,7 @@
         ch.cur[j].copy(ch.cur[j - 1]).addScaledVector(_hv1, ch.seg[j - 1].len);
       }
     }
-    for (j = 1; j < n; j++) hairCollidePoint(ch.cur[j], hs, ch, j);
+    for (j = 1; j < n; j++) if (!lm || !lm[j]) hairCollidePoint(ch.cur[j], hs, ch, j);
   }
 
   // Cosserat-rod-like bending stiffness: project the curvature vector
@@ -1038,7 +1064,11 @@
       var cy = (t2y - t1y) - (sd2.y - sd1.y);
       var cz = (t2z - t1z) - (sd2.z - sd1.z);
       if (cx * cx + cy * cy + cz * cz < 1e-12) continue;
-      var w1 = i - 1 === 0 ? 0 : 1, w2 = 1, w3 = 1;
+      var lmB = ch.lockM;
+      var w1 = (i - 1 === 0 || (lmB && lmB[i - 1])) ? 0 : 1;
+      var w2 = (lmB && lmB[i]) ? 0 : 1;
+      var w3 = (lmB && lmB[i + 1]) ? 0 : 1;
+      if (w1 + w2 + w3 === 0) continue;
       var c12 = t1x * t2x + t1y * t2y + t1z * t2z;
       var aUse = kinkA;
       if (minAng > 0) {
@@ -1113,6 +1143,7 @@
     var cur = ch.cur, seg = ch.seg;
     var nx = ch.skNx, ny = ch.skNy, nz = ch.skNz;
     var a = ch.skA, b = ch.skB, c = ch.skC, x = ch.skX;
+    var lm = ch.lockM;
     for (var it = 0; it < 12; it++) {
       var maxErr = 0;
       for (var i = 0; i < m; i++) {
@@ -1131,10 +1162,18 @@
       }
       if (maxErr < 2e-4) break;
       for (var i2 = 0; i2 < m; i2++) {
-        a[i2] = i2 === 0 ? 1 : 2;
-        if (i2 < m - 1) {
-          c[i2] = -(nx[i2] * nx[i2 + 1] + ny[i2] * ny[i2 + 1] + nz[i2] * nz[i2 + 1]);
-        } else c[i2] = 0;
+        // inverse mass: root and hard-locked joints are fixed (0), free = 1
+        var m0 = (i2 === 0 || (lm && lm[i2])) ? 0 : 1;
+        var m1 = (lm && lm[i2 + 1]) ? 0 : 1;
+        var ai = m0 + m1;
+        if (ai < 1e-9) {
+          a[i2] = 1; b[i2] = 0; c[i2] = 0;
+        } else {
+          a[i2] = ai;
+          if (i2 < m - 1) {
+            c[i2] = -m1 * (nx[i2] * nx[i2 + 1] + ny[i2] * ny[i2 + 1] + nz[i2] * nz[i2 + 1]);
+          } else c[i2] = 0;
+        }
       }
       var ok = true;
       for (var i3 = 1; i3 < m; i3++) {
@@ -1151,6 +1190,7 @@
         else x[i4] = (b[i4] - c[i4] * x[i4 + 1]) / a[i4];
       }
       for (var j = 1; j < n; j++) {
+        if (lm && lm[j]) continue;
         var cx = x[j - 1] * nx[j - 1], cy = x[j - 1] * ny[j - 1], cz = x[j - 1] * nz[j - 1];
         if (j < m) {
           cx -= x[j] * nx[j]; cy -= x[j] * ny[j]; cz -= x[j] * nz[j];
@@ -1406,9 +1446,11 @@
     updateHairFrame();
     var qd = hs.qd;
     var hp = hs.head.position;
+    var curvePrep0 = hairCurvePrep();
     for (var ci = 0; ci < hs.chains.length; ci++) {
       var ch = hs.chains[ci];
       var n = ch.rest.length;
+      hairLockMask(ch, curvePrep0);
       for (var j = 0; j < n; j++) {
         _hv2.copy(ch.rest[j]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
         ch.cur[j].copy(_hv2);
@@ -1486,11 +1528,23 @@
         }
         continue;
       }
+      // stiffness profile + hard-lock mask for this lock (100% plateau =
+      // absolute rigid, unaffected by physics of the softer lower segments)
+      var lockM = hairLockMask(ch, curvePrep);
       // --- 1. root pinned, free particles integrated (Verlet) ---------------
       _hv2.copy(ch.rest[0]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
       cur[0].copy(_hv2);
       prev[0].copy(_hv2);
       for (var j = 1; j < n; j++) {
+        push[j].set(0, 0, 0);
+        ch.cnorm[j].set(0, 0, 0);
+        if (lockM[j]) {
+          _hv2.copy(ch.rest[j]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
+          cur[j].copy(_hv2);
+          prev[j].copy(_hv2);
+          vel[j].set(0, 0, 0);
+          continue;
+        }
         _hv1.copy(cur[j]).sub(prev[j]).multiplyScalar(keep);
         var dl = _hv1.length();
         if (dl > maxDisp) _hv1.multiplyScalar(maxDisp / dl);
@@ -1498,12 +1552,11 @@
         _hv1.y -= gAccC * h * h;
         cur[j].add(_hv1);
         vel[j].copy(_hv1);
-        push[j].set(0, 0, 0);
-        ch.cnorm[j].set(0, 0, 0);
       }
       // internal friction: pull each joint's velocity toward its parent's
       // (walk backwards so the parent's pre-damping displacement is intact)
       for (var jd = n - 1; jd >= 1; jd--) {
+        if (lockM[jd]) continue;
         _hv1.copy(cur[jd]).sub(prev[jd]);
         _hv2.copy(cur[jd - 1]).sub(prev[jd - 1]);
         _hv1.lerp(_hv2, kIntChain);
@@ -1515,12 +1568,17 @@
       // the chain during fast head motion); SHAKE redistributes the result
       // while keeping segment lengths exact.
       for (var j2 = 1; j2 < n; j2++) {
-        var u = j2 / (n - 1);
-        var sk = hairCurveEval(curvePrep, u);
+        _hv2.copy(ch.rest[j2]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
+        if (lockM[j2]) {
+          cur[j2].copy(_hv2);
+          prev[j2].copy(_hv2);
+          vel[j2].set(0, 0, 0);
+          continue;
+        }
+        var sk = ch.skProf[j2];
         var kRest = Math.min(1, Math.max(kFloor, sk * driveScale));
         if (kRest > 1e-4) {
           var alpha = 1 - Math.exp(-HAIR_ANG_RATE * kRest * h);
-          _hv2.copy(ch.rest[j2]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
           cur[j2].lerp(_hv2, alpha);
         }
       }
@@ -1541,6 +1599,7 @@
       // --- 3. constraints: body colliders + exact segment lengths -----------
       for (var it = 0; it < 3; it++) {
         for (var j3 = 1; j3 < n; j3++) {
+          if (lockM[j3]) continue;
           _hc1.set(0, 0, 0);
           hairCollidePoint(cur[j3], hs, ch, j3, _hc1);
           push[j3].add(_hc1);
@@ -1553,6 +1612,7 @@
       // iterations and can point almost sideways, which made friction and
       // restitution act along a wrong normal and glue locks to the shoulder.
       for (var j4 = 1; j4 < n; j4++) {
+        if (lockM[j4]) continue;
         _hPre.copy(cur[j4]);
         _hc1.set(0, 0, 0);
         hairCollidePoint(cur[j4], hs, ch, j4, _hc1);
@@ -1583,6 +1643,15 @@
         var dnOut = vin < 0 ? -bounce * vin : 0;              // restitution
         // encode the post-contact velocity into prev for the next Verlet step
         prev[j5].copy(cur[j5]).addScaledVector(_hv3, -1).addScaledVector(_hv1, -dnOut);
+      }
+      // final guarantee: rigid prefix stays exactly on the head-rotated rest
+      // shape (no drift from solver / contact coupling below)
+      for (var jl = 1; jl < n; jl++) {
+        if (!lockM[jl]) continue;
+        _hv2.copy(ch.rest[jl]).sub(hs.headRestP).applyQuaternion(qd).add(hp);
+        cur[jl].copy(_hv2);
+        prev[jl].copy(_hv2);
+        vel[jl].set(0, 0, 0);
       }
     }
   }
