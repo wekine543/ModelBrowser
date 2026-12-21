@@ -230,6 +230,12 @@
     color: #b9c5d8; flex: 0 0 auto;
   }
   .hp-x2:hover { background: rgba(80, 115, 185, .3); color: #fff; }
+  .hp-curve { display: flex; flex-direction: column; gap: 3px; padding-top: 2px; }
+  .hp-curve-head { display: flex; align-items: center; gap: 6px; }
+  .hp-curve-head .hp-name { flex: 0 0 auto; }
+  .hp-curve-val { flex: 1 1 auto; min-width: 0; color: #93a0b5; font-size: 10px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hp-curve-canvas { width: 100%; height: 132px; display: block; border-radius: 6px; background: rgba(8, 12, 20, .35); border: 1px solid rgba(140, 165, 205, .14); touch-action: none; cursor: pointer; }
+  .hp-curve-axis { display: flex; justify-content: space-between; padding: 0 8px; color: #8a97ad; font-size: 10px; }
 
   /* ---------------------------------------------------------- material -- */
   .mp-row {
@@ -528,23 +534,14 @@
           <span id="hpBodyRadiusVal" class="hp-val">1.00×</span>
           <button type="button" id="hpBodyRadiusX2" class="hp-x2" title="把身体碰撞半径可调上限乘 2">×2</button>
         </div>
-        <div class="hp-item">
-          <span class="hp-name" title="靠近头皮的发根段保持造型的刚性">发根刚性</span>
-          <input type="range" id="hpRoot" min="0" max="100" step="1" value="12">
-          <span id="hpRootVal" class="hp-val">12%</span>
-          <button type="button" id="hpRootX2" class="hp-x2" title="把发根刚性可调上限乘 2">×2</button>
-        </div>
-        <div class="hp-item">
-          <span class="hp-name" title="发束中段保持造型的刚性">发中刚性</span>
-          <input type="range" id="hpMid" min="0" max="100" step="1" value="5">
-          <span id="hpMidVal" class="hp-val">5%</span>
-          <button type="button" id="hpMidX2" class="hp-x2" title="把发中刚性可调上限乘 2">×2</button>
-        </div>
-        <div class="hp-item">
-          <span class="hp-name" title="发梢保持造型的刚性">发尾刚性</span>
-          <input type="range" id="hpTip" min="0" max="100" step="1" value="0">
-          <span id="hpTipVal" class="hp-val">0%</span>
-          <button type="button" id="hpTipX2" class="hp-x2" title="把发尾刚性可调上限乘 2">×2</button>
+        <div class="hp-curve">
+          <div class="hp-curve-head">
+            <span class="hp-name" title="沿头发长度（发根 → 25% → 50% → 75% → 发尾）的刚性曲线：拖动 5 个控制点调整，点间为平滑单调插值，沿发长均匀分布">刚性曲线</span>
+            <span id="hpCurveVal" class="hp-curve-val">12 / 8.5 / 5 / 2.5 / 0 %</span>
+            <button type="button" id="hpCurveX2" class="hp-x2" title="把刚性曲线可调上限乘 2">×2</button>
+          </div>
+          <canvas id="hpCurve" class="hp-curve-canvas" height="132" title="拖动控制点（从左到右：发根、25%、50%、75%、发尾）调整各段刚性；向上更硬，向下更软"></canvas>
+          <div class="hp-curve-axis"><span>发根</span><span>25%</span><span>50%</span><span>75%</span><span>发尾</span></div>
         </div>
         <div class="hp-item">
           <span class="hp-name" title="刘海 / 鬓发等短发的摆动幅度">刘海摆幅</span>
