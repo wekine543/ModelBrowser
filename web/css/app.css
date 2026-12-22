@@ -205,6 +205,28 @@ body.motions-mode select#sort { display: none; }
 .card.motion-card .card-actions { opacity: 1; transform: none; }
 .card.motion-card .card-actions button { background: rgba(12, 16, 24, .6); }
 .card.motion-card:hover .card-actions button { background: rgba(12, 16, 24, .78); }
+.card.motion-card.drop-hover {
+  border-color: rgba(120, 180, 255, .95);
+  box-shadow: 0 0 0 2px rgba(90, 150, 255, .38), 0 16px 34px rgba(0, 0, 0, .45);
+}
+.card.motion-card.drop-hover .motion-cover {
+  background:
+    radial-gradient(90% 120% at 15% 20%, rgba(140, 195, 255, .46) 0%, transparent 60%),
+    linear-gradient(135deg, #2c406d 0%, #1a2439 72%);
+}
+.motion-bgm {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  margin-top: 4px; padding: 4px 6px 4px 7px; border-radius: 7px;
+  background: rgba(80, 140, 250, .12); border: 1px solid rgba(110, 160, 250, .24);
+  font-size: 11.5px; color: #b9d3ff;
+}
+.motion-bgm-note { flex: 0 0 auto; font-size: 12px; opacity: .9; }
+.motion-bgm-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.motion-bgm-x {
+  flex: 0 0 auto; border: 0; background: none; color: #8fa4c8; cursor: pointer;
+  font-size: 14px; line-height: 1; padding: 0 2px;
+}
+.motion-bgm-x:hover { color: #ffb3b3; }
 @media (max-width: 980px) {
   .lib-head { flex-wrap: wrap; gap: 10px; }
 }

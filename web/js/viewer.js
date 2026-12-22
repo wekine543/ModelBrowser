@@ -307,6 +307,11 @@
   //      Timeline motions retargeted from other old-format CUA models) -------
   var animClips = null;
   var animLabels = [];
+  var animBgms = [];
+  var bgmAudio = null;
+  var bgmUrl = '';
+  var bgmBlocked = false;
+  var bgmGestureBound = false;
   var animMixer = null;
   var animAction = null;
   var animClipIndex = -1;
@@ -1835,7 +1840,187 @@
     syncHairCfgUi();
   })();
 
+  // ---- background music bound to a motion (main UI binds it to the card) ----
+  var BGM_VOL_KEY = 'mb_bgm_volume';
+  function loadBgmVolume() {
+    try {
+      var v = parseFloat(localStorage.getItem(BGM_VOL_KEY));
+      return isFinite(v) && v >= 0 && v <= 1 ? v : 0.8;
+    } catch (e) { return 0.8; }
+  }
+  function saveBgmVolume(v) {
+    try { localStorage.setItem(BGM_VOL_KEY, String(v)); } catch (e) { /* ignore */ }
+  }
+  var bgmVolume = loadBgmVolume();
+
+  function bgmFromMotionRecord(m) {
+    if (!m || !m.bgmFile) return null;
+    return { id: m.id, name: m.bgmName || m.bgmFile, v: m.bgmUpdatedAt || m.bgmFile };
+  }
+
+  function ensureBgmAudio() {
+    if (bgmAudio) return bgmAudio;
+    bgmAudio = new Audio();
+    bgmAudio.preload = 'auto';
+    bgmAudio.loop = true;
+    bgmAudio.volume = bgmVolume;
+    bgmAudio.addEventListener('error', function () {
+      if (bgmUrl) showToast('背景音乐无法播放');
+    });
+    return bgmAudio;
+  }
+
+  function bgmUrlOf(info) {
+    if (!info || !info.id) return '';
+    return '/api/motions/' + encodeURIComponent(info.id) + '/bgm?t=' + encodeURIComponent(token) +
+      (info.v ? '&v=' + encodeURIComponent(info.v) : '');
+  }
+
+  function syncBgmVolumeUi() {
+    var pct = Math.round(bgmVolume * 100);
+    var sl = $('bgmVol');
+    var val = $('bgmVolVal');
+    if (sl) sl.value = String(pct);
+    if (val) val.textContent = pct + '%';
+  }
+
+  function hideBgmBar() {
+    var box = $('bgmBox');
+    var sep = $('bgmSep');
+    if (box) box.hidden = true;
+    if (sep) sep.hidden = true;
+  }
+
+  function showBgmBar(info) {
+    var box = $('bgmBox');
+    var sep = $('bgmSep');
+    var nm = $('bgmName');
+    var title = info.name || '背景音乐';
+    if (nm) {
+      nm.textContent = title;
+      nm.title = '背景音乐：' + title;
+    }
+    if (box) box.hidden = false;
+    if (sep) sep.hidden = false;
+    syncBgmVolumeUi();
+  }
+
+  function stopBgm(clearSource) {
+    bgmUrl = '';
+    bgmBlocked = false;
+    if (bgmAudio) {
+      try { bgmAudio.pause(); } catch (e) { /* ignore */ }
+      if (clearSource) {
+        try { bgmAudio.removeAttribute('src'); bgmAudio.load(); } catch (e) { /* ignore */ }
+      }
+    }
+    hideBgmBar();
+  }
+
+  // If the browser blocks autoplay, wait for the first click or key press.
+  function bindBgmGesture() {
+    if (bgmGestureBound) return;
+    bgmGestureBound = true;
+    var resume = function () {
+      if (!bgmBlocked || !bgmAudio || !bgmUrl || !animPlaying) return;
+      bgmBlocked = false;
+      var p = bgmAudio.play();
+      if (p && p.catch) p.catch(function () { bgmBlocked = true; });
+    };
+    document.addEventListener('pointerdown', resume, true);
+    document.addEventListener('keydown', resume, true);
+  }
+
+  function playBgmNow() {
+    if (!bgmAudio || !bgmUrl) return;
+    bgmBlocked = false;
+    var p = bgmAudio.play();
+    if (p && p.catch) p.catch(function () {
+      bgmBlocked = true;
+      bindBgmGesture();
+    });
+  }
+
+  window.__MB_BGM = function () {
+    var box = $('bgmBox');
+    return {
+      url: bgmUrl,
+      name: ($('bgmName') && $('bgmName').textContent) || '',
+      hidden: !box || box.hidden,
+      playing: !!(bgmAudio && !bgmAudio.paused && !bgmAudio.ended),
+      time: bgmAudio ? bgmAudio.currentTime : 0,
+      duration: bgmAudio && isFinite(bgmAudio.duration) ? bgmAudio.duration : 0,
+      volume: bgmAudio ? bgmAudio.volume : bgmVolume,
+      blocked: bgmBlocked
+    };
+  };
+
+  function startBgmFrom(info, restart) {
+    var audio = ensureBgmAudio();
+    var url = bgmUrlOf(info);
+    if (!url) { stopBgm(true); return; }
+    if (bgmUrl !== url) {
+      bgmUrl = url;
+      audio.src = url;
+      restart = true;
+    }
+    showBgmBar(info);
+    audio.volume = bgmVolume;
+    if (restart) {
+      try { audio.currentTime = 0; } catch (e) { /* ignore */ }
+    }
+    if (animPlaying) playBgmNow();
+    else { try { audio.pause(); } catch (e) { /* ignore */ } }
+  }
+
+  function applyBgmForClip(restart) {
+    var info = (animBgms && animClipIndex >= 0 && animClipIndex < animBgms.length) ? animBgms[animClipIndex] : null;
+    if (!info) { stopBgm(true); return; }
+    startBgmFrom(info, restart);
+  }
+
+  // Model-extracted motions appear as built-in clips on their source model;
+  // map their motion records back to clip indexes so their bound music works too.
+  function applyOwnMotionBgms(list) {
+    if (!animClips || !rigState || !rigState.rig) return;
+    var changed = false;
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (!m || m.sourceModelId !== modelId) continue;
+      if (!bgmFromMotionRecord(m)) continue;
+      var idx = -1;
+      if (m.legacyKey) {
+        var mm = /^glb\|[^|]+\|(\d+)$/.exec(m.legacyKey);
+        if (mm) idx = parseInt(mm[1], 10);
+      }
+      if (idx < 0 || idx >= animClips.length) {
+        for (var k = 0; k < animClips.length; k++) {
+          var cn = animClips[k] && animClips[k].name;
+          if (cn && (cn === m.name || cn === m.originalName)) { idx = k; break; }
+        }
+      }
+      if (idx < 0 || idx >= animClips.length) continue;
+      animBgms[idx] = bgmFromMotionRecord(m);
+      changed = true;
+    }
+    if (changed && animClipIndex >= 0 && animBgms[animClipIndex]) applyBgmForClip(false);
+  }
+
+  if ($('bgmVol')) {
+    syncBgmVolumeUi();
+    $('bgmVol').addEventListener('input', function () {
+      var pct = parseInt(this.value, 10);
+      if (!isFinite(pct)) return;
+      bgmVolume = Math.max(0, Math.min(1, pct / 100));
+      if (bgmAudio) bgmAudio.volume = bgmVolume;
+      saveBgmVolume(bgmVolume);
+      syncBgmVolumeUi();
+    });
+  }
+
   function clearAnimations() {
+    stopBgm(true);
+    animBgms = [];
     if (animMixer) animMixer.stopAllAction();
     animMixer = null;
     animAction = null;
@@ -1920,6 +2105,7 @@
     animPlaying = true;
     animMixer.setTime(0);
     updateAnimBar();
+    applyBgmForClip(true);
   }
 
   function toggleAnimPlay() {
@@ -1928,6 +2114,8 @@
     animAction.paused = !animPlaying;
     if (animPlaying && animMixer) animMixer.update(0);
     updateAnimBar();
+    if (animPlaying) playBgmNow();
+    else if (bgmAudio) { try { bgmAudio.pause(); } catch (e) { /* ignore */ } }
   }
 
   function detectRigState(gltf) {
@@ -1996,7 +2184,10 @@
     if (idx < 0) {
       animClips.push(entry.clip);
       animLabels.push(entry.label);
+      animBgms.push(entry.bgm || null);
       idx = animClips.length - 1;
+    } else if (entry.bgm) {
+      animBgms[idx] = entry.bgm;
     }
     renderAnimChips();
     updateAnimBarVisibility();
@@ -2144,7 +2335,7 @@
     }
     var title = data.name || (info && info.name) || '动作';
     var label = (info && info.sourceModelName ? info.sourceModelName + ' · ' : '') + title;
-    return { clip: new THREE.AnimationClip(label, tLast, tracks), label: label };
+    return { clip: new THREE.AnimationClip(label, tLast, tracks), label: label, bgm: bgmFromMotionRecord(info) };
   }
 
   function onExtMotionChange() {
@@ -2206,6 +2397,7 @@
     api('/api/motions').then(function (res) {
       if (rid !== modelId) return;
       var list = (res && res.motions) || [];
+      applyOwnMotionBgms(list);
       list = list.filter(function (m) {
         return m && m.id && m.sourceModelId !== modelId;
       });
@@ -2266,9 +2458,11 @@
     var clips = (gltf && gltf.animations) ? gltf.animations : [];
     animClips = [];
     animLabels = [];
+    animBgms = [];
     for (var ci = 0; ci < clips.length; ci++) {
       animClips.push(clips[ci]);
       animLabels.push(clips[ci].name || ('动作 ' + (ci + 1)));
+      animBgms.push(null);
     }
     if (animClips.length && model) animMixer = new THREE.AnimationMixer(model);
     if (isThumb) {

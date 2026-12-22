@@ -330,6 +330,45 @@
 
   var MAT_CLIP_KEY = 'mb_mat_clip_v1';
 
+  function clipHairNum(v, lo, hi, fb) {
+    v = parseFloat(v);
+    if (!isFinite(v)) return fb;
+    return Math.round(Math.max(lo, Math.min(hi, v)) * 1000) / 1000;
+  }
+
+  function normalizeHairClip(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    var curves = {};
+    if (raw.curves && typeof raw.curves === 'object' && !Array.isArray(raw.curves)) {
+      Object.keys(raw.curves).forEach(function (k) {
+        if (!/^\d+$/.test(String(k))) return;
+        var arr = raw.curves[k];
+        if (!Array.isArray(arr) || arr.length !== 5) return;
+        var out = [];
+        for (var i = 0; i < 5; i++) {
+          var n = parseFloat(arr[i]);
+          if (!isFinite(n)) return;
+          out.push(Math.round(Math.max(0, Math.min(100, n)) * 10) / 10);
+        }
+        curves[String(k)] = out;
+      });
+    }
+    return {
+      gravity: clipHairNum(raw.gravity, 0, 1e9, 1),
+      weight: clipHairNum(raw.weight, 0.1, 1e9, 1),
+      air: clipHairNum(raw.air, 0, 1e9, 1),
+      swing: clipHairNum(raw.swing, 0, 1e9, 1),
+      collide: clipHairNum(raw.collide, 0, 1e9, 0),
+      headRadius: clipHairNum(raw.headRadius, 0.2, 1e9, 1),
+      bodyRadius: clipHairNum(raw.bodyRadius, 0.2, 1e9, 1),
+      curves: curves
+    };
+  }
+
+  function hairCurveCountOf(hair) {
+    return hair && hair.curves ? Object.keys(hair.curves).length : 0;
+  }
+
   function readMatClip() {
     try {
       var c = JSON.parse(localStorage.getItem(MAT_CLIP_KEY) || 'null');
@@ -350,14 +389,17 @@
           states.push({ name: st.name.trim(), visible: vis });
         }
       }
-      if (!Object.keys(ov).length && !states.length) return null;
+      var hair = normalizeHairClip(c.hair);
+      if (!Object.keys(ov).length && !states.length && !hair) return null;
       return {
         sourceId: c.sourceId,
         sourceName: c.sourceName,
         overrides: ov,
         states: states,
+        hair: hair,
         count: Object.keys(ov).length,
         stateCount: states.length,
+        hairCurveCount: hairCurveCountOf(hair),
         ts: c.ts
       };
     } catch (e) { /* ignore */ }
@@ -395,20 +437,23 @@
           states.push({ name: st.name.trim(), visible: vis });
         }
       }
+      var hair = normalizeHairClip(stCfg.hair);
+      var hc = hairCurveCountOf(hair);
       var sn = states.length;
-      if (!n && !sn) {
-        toast('「' + (m.name || m.id) + '」没有调整过的材质参数或材质状态可复制');
+      if (!n && !sn && !hair) {
+        toast('「' + (m.name || m.id) + '」没有调整过的材质参数、材质状态或头发物理参数可复制');
         return;
       }
       writeMatClip({
         sourceId: m.id, sourceName: m.name || m.id,
-        overrides: ov, states: states,
-        count: n, stateCount: sn, ts: Date.now()
+        overrides: ov, states: states, hair: hair,
+        count: n, stateCount: sn, hairCurveCount: hc, ts: Date.now()
       });
       var parts = [];
       if (n) parts.push(n + ' 项材质参数');
       if (sn) parts.push(sn + ' 个材质状态');
-      toast('已复制「' + (m.name || m.id) + '」的 ' + parts.join('和 ') + '，到另一个模型上点“粘贴”');
+      if (hair) parts.push('头发物理参数' + (hc ? '（含 ' + hc + ' 条刚性曲线）' : ''));
+      toast('已复制「' + (m.name || m.id) + '」的 ' + parts.join('、') + '，到另一个模型上点“粘贴”');
       render();
     }).catch(function (e) {
       toast('复制材质参数失败：' + e.message);
@@ -422,7 +467,13 @@
     api('/api/models/' + encodeURIComponent(m.id) + '/materials/paste', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ version: 1, overrides: clip.overrides, states: clip.states || [] })
+      body: JSON.stringify({
+        version: 1,
+        overrides: clip.overrides,
+        states: clip.states || [],
+        hair: clip.hair || null,
+        sourceId: clip.sourceId || null
+      })
     }).then(function (res) {
       res = res || {};
       var applied = res.applied || 0;
@@ -443,6 +494,22 @@
             (statesSkipped.length ? '（' + statesSkipped.length + ' 个因目标模型没有相同名称材质已跳过）' : ''));
         } else {
           msgs.push(statesSkipped.length + ' 个材质状态因目标模型没有相同名称材质，未套用');
+        }
+      }
+      if (clip.hair) {
+        var hCurves = res.hairCurvesApplied || 0;
+        var hUn = Array.isArray(res.hairCurvesUnmatched) ? res.hairCurvesUnmatched.length : 0;
+        if (res.hairApplied) {
+          var ht = '已套用头发物理参数';
+          if (hCurves > 0) {
+            ht += '和 ' + hCurves + ' 条头发刚性曲线' +
+              (hUn ? '（' + hUn + ' 条因目标模型没有相同头发材质已跳过）' : '');
+          } else if (clip.hairCurveCount > 0) {
+            ht += '（' + hUn + ' 条刚性曲线因目标模型没有相同头发材质已跳过）';
+          }
+          msgs.push(ht);
+        } else if (res.hairSkipped) {
+          msgs.push('目标模型没有头发，未套用头发物理参数');
         }
       }
       if (!msgs.length) msgs.push('没有可粘贴的内容');
@@ -834,6 +901,7 @@
     thumb: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M20 4v4.5h-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg>',
     copy: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><rect x="9" y="9" width="10" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15 9V6.5A1.5 1.5 0 0 0 13.5 5h-7A1.5 1.5 0 0 0 5 6.5v7A1.5 1.5 0 0 0 6.5 15H9" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
     paste: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><rect x="5" y="5" width="14" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="9" y="3.5" width="6" height="3" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 11h6M9 14.5h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+    bgm: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M9 17.5V5.6l9-1.8v11.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="6.6" cy="17.6" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="15.6" cy="15.4" r="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
     del: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M4 7h16M9 7V4.8h6V7M6.5 7l.9 12.2h9.2L17.5 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><path d="M10 10.5v5.5M14 10.5v5.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>'
   };
 
@@ -910,11 +978,12 @@
     }
     var clip = readMatClip();
     actions.appendChild(makeAction('rename', '重命名'));
-    actions.appendChild(makeAction('copy', '复制材质参数和材质状态'));
+    actions.appendChild(makeAction('copy', '复制材质参数、材质状态和头发物理参数'));
     var clipDesc = [];
     if (clip) {
       if (clip.count) clipDesc.push(clip.count + ' 项材质参数');
       if (clip.stateCount) clipDesc.push(clip.stateCount + ' 个材质状态');
+      if (clip.hair) clipDesc.push('头发物理参数' + (clip.hairCurveCount ? '（' + clip.hairCurveCount + ' 条刚性曲线）' : ''));
     }
     var pasteBtn = makeAction('paste', clip
       ? (clip.sourceId === m.id ? '请粘贴到其他模型' : '粘贴「' + clip.sourceName + '」：' + (clipDesc.join(' + ') || '配置'))
@@ -1087,6 +1156,104 @@
     });
   }
 
+  // ------------------------------------------------------- motion BGM --
+  var BGM_AUDIO_RX = /\.(mp3|wav|ogg|m4a|aac|flac|opus|weba)$/i;
+  var BGM_MAX_BYTES = 200 * 1024 * 1024;
+  var bgmPickTarget = null;
+
+  function isAudioFile(file) {
+    return !!file && BGM_AUDIO_RX.test(file.name || '');
+  }
+
+  function audioRejectReason(file) {
+    if (!isAudioFile(file)) return '仅支持常见音乐文件（mp3 / wav / ogg / m4a / aac / flac）';
+    if (file.size > BGM_MAX_BYTES) return '音乐文件过大（上限 200 MB）';
+    return '';
+  }
+
+  function bindBgm(m, file) {
+    if (!m || !file) return;
+    var bad = audioRejectReason(file);
+    if (bad) { toast(bad); return; }
+    var mid = m.id;
+    var title = m.name || '动作';
+    toast('正在绑定背景音乐…');
+    file.arrayBuffer().then(function (buf) {
+      return api('/api/motions/' + encodeURIComponent(mid) + '/bgm?name=' + encodeURIComponent(file.name || '音乐'), {
+        method: 'POST',
+        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        body: buf
+      });
+    }).then(function (rec) {
+      toast('已将「' + ((rec && rec.bgmName) || file.name) + '」绑定为「' + title + '」的背景音乐');
+      loadMotions(false);
+    }).catch(function (e) {
+      toast('绑定音乐失败：' + e.message);
+    });
+  }
+
+  function unbindBgm(m) {
+    if (!m) return;
+    api('/api/motions/' + encodeURIComponent(m.id) + '/bgm', { method: 'DELETE' }).then(function () {
+      toast('已解除「' + (m.name || '动作') + '」的背景音乐');
+      loadMotions(false);
+    }).catch(function (e) {
+      toast('解除背景音乐失败：' + e.message);
+    });
+  }
+
+  function promptReplaceBgm(m, file) {
+    var bad = audioRejectReason(file);
+    if (bad) { toast(bad); return; }
+    openModal({
+      title: '替换背景音乐',
+      kind: 'replace-bgm',
+      text: '「' + (m.name || '动作') + '」已绑定背景音乐「' + (m.bgmName || m.bgmFile || '') +
+        '」。是否用「' + (file.name || '新音乐') + '」替换？',
+      buttons: [
+        { label: '保留原音乐', kind: 'ghost', onClick: function (h) { h.close(); } },
+        {
+          label: '替换', kind: 'primary', id: 'bgmReplace',
+          onClick: function (h) { h.close(); bindBgm(m, file); }
+        }
+      ]
+    });
+  }
+
+  function handleCardBgmDrop(card, file) {
+    var id = card && card.getAttribute ? card.getAttribute('data-motion-id') : '';
+    var m = null;
+    for (var i = 0; i < motions.length; i++) {
+      if (motions[i].id === id) { m = motions[i]; break; }
+    }
+    if (!m) return;
+    var bad = audioRejectReason(file);
+    if (bad) { toast(bad); return; }
+    if (m.bgmFile) promptReplaceBgm(m, file);
+    else bindBgm(m, file);
+  }
+
+  function pickBgmForMotion(m) {
+    var inp = $('bgmFilePick');
+    if (!inp) return;
+    bgmPickTarget = m;
+    inp.value = '';
+    inp.click();
+  }
+
+  (function initBgmPicker() {
+    var inp = $('bgmFilePick');
+    if (!inp) return;
+    inp.addEventListener('change', function () {
+      var f = inp.files && inp.files[0];
+      var m = bgmPickTarget;
+      bgmPickTarget = null;
+      if (!f || !m) return;
+      if (m.bgmFile) promptReplaceBgm(m, f);
+      else bindBgm(m, f);
+    });
+  })();
+
   function buildMotionCard(m) {
     var card = document.createElement('article');
     card.className = 'card motion-card';
@@ -1117,10 +1284,14 @@
         e.preventDefault();
         e.stopPropagation();
         if (act === 'rename') promptRenameMotion(m);
+        else if (act === 'bgm') pickBgmForMotion(m);
         else if (act === 'del') promptDeleteMotion(m);
       });
       return btn;
     }
+    actions.appendChild(actBtn('bgm', m.bgmFile
+      ? '更换背景音乐「' + (m.bgmName || m.bgmFile) + '」（也可把音乐拖到卡片上）'
+      : '绑定背景音乐（也可把音乐拖到卡片上）'));
     actions.appendChild(actBtn('rename', '重命名动作'));
     actions.appendChild(actBtn('del', '删除（送入回收站）', 'del'));
     card.appendChild(actions);
@@ -1170,6 +1341,34 @@
     meta2.appendChild(dt);
     body.appendChild(meta2);
 
+    if (m.bgmFile) {
+      var bgm = document.createElement('div');
+      bgm.className = 'motion-bgm';
+      bgm.title = '已绑定背景音乐：' + (m.bgmName || m.bgmFile) + '\n把其他音乐拖到卡片上可替换';
+      var note = document.createElement('span');
+      note.className = 'motion-bgm-note';
+      note.textContent = '♪';
+      note.setAttribute('aria-hidden', 'true');
+      var bgmName = document.createElement('span');
+      bgmName.className = 'motion-bgm-name';
+      bgmName.textContent = m.bgmName || m.bgmFile;
+      var bgmX = document.createElement('button');
+      bgmX.type = 'button';
+      bgmX.className = 'motion-bgm-x';
+      bgmX.title = '解除背景音乐';
+      bgmX.setAttribute('aria-label', '解除背景音乐');
+      bgmX.textContent = '×';
+      bgmX.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        unbindBgm(m);
+      });
+      bgm.appendChild(note);
+      bgm.appendChild(bgmName);
+      bgm.appendChild(bgmX);
+      body.appendChild(bgm);
+    }
+
     card.appendChild(body);
     return card;
   }
@@ -1180,7 +1379,7 @@
     grid.innerHTML = '';
     $('libSub').textContent = motions.length
       ? '共 ' + motions.length + ' 个动作' + (list.length !== motions.length ? ' · 当前显示 ' + list.length + ' 个' : '') +
-        ' · 动作独立保存在本地 data\\motions 文件夹，可在任意旧格式 CUA 模型查看页套用'
+        ' · 动作独立保存在本地 data\\motions 文件夹，可在任意旧格式 CUA 模型查看页套用 · 把音乐拖到动作卡片上可绑定背景音乐'
       : '还没有动作';
 
     if (!motions.length) {
@@ -1326,26 +1525,65 @@
 
   var veil = $('dropVeil');
   var dragDepth = 0;
+  var dropCard = null;
+
+  function motionCardAtPoint(e) {
+    if (ui.tab !== 'motions') return null;
+    if (typeof e.clientX !== 'number' || typeof document.elementFromPoint !== 'function') return null;
+    var el = document.elementFromPoint(e.clientX, e.clientY);
+    return el && el.closest ? el.closest('.motion-card') : null;
+  }
+
+  function setDropCard(card) {
+    if (dropCard === card) return;
+    if (dropCard) dropCard.classList.remove('drop-hover');
+    dropCard = card;
+    if (dropCard) dropCard.classList.add('drop-hover');
+  }
+
   window.addEventListener('dragenter', function (e) {
     e.preventDefault();
     dragDepth++;
-    veil.classList.add('show');
+    var card = motionCardAtPoint(e);
+    if (card) {
+      setDropCard(card);
+      veil.classList.remove('show');
+    } else {
+      veil.classList.add('show');
+    }
   });
   window.addEventListener('dragover', function (e) {
     e.preventDefault();
+    var card = motionCardAtPoint(e);
+    if (card) {
+      setDropCard(card);
+      veil.classList.remove('show');
+    } else {
+      setDropCard(null);
+      if (dragDepth > 0) veil.classList.add('show');
+    }
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
   });
   window.addEventListener('dragleave', function (e) {
     e.preventDefault();
     dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) veil.classList.remove('show');
+    if (dragDepth === 0) {
+      setDropCard(null);
+      veil.classList.remove('show');
+    }
   });
   window.addEventListener('drop', function (e) {
     e.preventDefault();
+    var card = dropCard || motionCardAtPoint(e);
     dragDepth = 0;
+    setDropCard(null);
     veil.classList.remove('show');
     var files = e.dataTransfer && e.dataTransfer.files;
     if (!files || !files.length) return;
+    if (card) {
+      handleCardBgmDrop(card, files[0]);
+      return;
+    }
     if (bridge && typeof bridge.postMessageWithAdditionalObjects === 'function') {
       try {
         bridge.postMessageWithAdditionalObjects({ type: 'dropFiles' }, Array.prototype.slice.call(files));

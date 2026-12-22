@@ -67,7 +67,8 @@ public sealed class MainForm : Form
             Directory.CreateDirectory(userData);
             Log("start version=" + Program.AppVersion + " baseUrl=" + _server.BaseUrl);
             // Never let an inherited HTTP_PROXY route loopback traffic through a proxy.
-            var webViewArgs = "--no-proxy-server";
+            // _autoplay-policy lets a motion's background music start with the animation without a click.
+            var webViewArgs = "--no-proxy-server --autoplay-policy=no-user-gesture-required";
             var envArgs = Environment.GetEnvironmentVariable("MODELBROWSER_WEBVIEW_ARGS");
             if (!string.IsNullOrWhiteSpace(_extraWebArgs))
             {

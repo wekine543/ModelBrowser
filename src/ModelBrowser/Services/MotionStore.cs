@@ -27,6 +27,12 @@ public sealed class MotionRecord
     public string? LegacyKey { get; set; }
     /// <summary>P2CM payloads are stored in the mirrored GLB/Three.js coordinate space.</summary>
     public bool Mirrored { get; set; }
+    /// <summary>Background music file stored beside motion.json (e.g. "bgm.mp3"); null when unbound.</summary>
+    public string? BgmFile { get; set; }
+    /// <summary>Original music file name shown to the user.</summary>
+    public string? BgmName { get; set; }
+    public long BgmBytes { get; set; }
+    public DateTimeOffset? BgmUpdatedAt { get; set; }
 }
 
 public sealed class MotionImportResult
@@ -49,6 +55,8 @@ public sealed class MotionStore
     private const int MaxFrames = 18001;
     private const int MaxScalars = 5120;
     private const long MaxValues = 16_777_216;
+    public const long MaxBgmBytes = 200L * 1024 * 1024;
+    private static readonly string[] BgmExtensions = { ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus", ".weba" };
 
     /// <summary>Recorded body bones in PersonToCUAMotion channel order (67).</summary>
     private static readonly string[] CanonicalBones =
@@ -185,6 +193,129 @@ public sealed class MotionStore
         _log?.Invoke("motion deleted " + id);
         return true;
     }
+
+    /// <summary>Store a bound background music file for a motion, replacing any previous one.</summary>
+    public MotionRecord? SetBgm(string id, string? originalName, Stream content, long declaredLength)
+    {
+        if (!IsValidId(id)) return null;
+        var cleanName = Path.GetFileName((originalName ?? "").Trim());
+        if (string.IsNullOrWhiteSpace(cleanName)) cleanName = "音乐";
+        var ext = Path.GetExtension(cleanName).ToLowerInvariant();
+        if (!BgmExtensions.Contains(ext))
+            throw new ArgumentException("仅支持常见音乐格式（mp3 / wav / ogg / m4a / aac / flac / opus）");
+        if (declaredLength > MaxBgmBytes)
+            throw new ArgumentException("音乐文件过大（上限 200 MB）");
+        lock (_gate)
+        {
+            var rec = ReadRecord(id);
+            if (rec == null) return null;
+            var dir = DirOf(id);
+            Directory.CreateDirectory(dir);
+            var fileName = "bgm" + ext;
+            var tmp = Path.Combine(dir, "bgm.upload.tmp");
+            long written = 0;
+            try
+            {
+                using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
+                {
+                    var buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = content.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        written += n;
+                        if (written > MaxBgmBytes)
+                            throw new ArgumentException("音乐文件过大（上限 200 MB）");
+                        fs.Write(buf, 0, n);
+                    }
+                }
+                if (written <= 0) throw new ArgumentException("音乐文件为空");
+                var oldFile = rec.BgmFile;
+                File.Move(tmp, Path.Combine(dir, fileName), true);
+                if (!string.IsNullOrEmpty(oldFile) &&
+                    !string.Equals(oldFile, fileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        var oldPath = Path.Combine(dir, Path.GetFileName(oldFile));
+                        if (File.Exists(oldPath)) File.Delete(oldPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log?.Invoke("delete old bgm failed " + id + ": " + ex.Message);
+                    }
+                }
+                rec.BgmFile = fileName;
+                rec.BgmName = cleanName;
+                rec.BgmBytes = written;
+                rec.BgmUpdatedAt = DateTimeOffset.Now;
+                AtomicFile.WriteJson(RecordPath(id), rec);
+                _log?.Invoke("motion bgm set " + id + " name=\"" + cleanName + "\" bytes=" + written);
+                return rec;
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* ignore */ }
+                throw;
+            }
+        }
+    }
+
+    /// <summary>Remove the bound background music of a motion.</summary>
+    public MotionRecord? ClearBgm(string id)
+    {
+        if (!IsValidId(id)) return null;
+        lock (_gate)
+        {
+            var rec = ReadRecord(id);
+            if (rec == null) return null;
+            var oldFile = rec.BgmFile;
+            rec.BgmFile = null;
+            rec.BgmName = null;
+            rec.BgmBytes = 0;
+            rec.BgmUpdatedAt = null;
+            if (!string.IsNullOrEmpty(oldFile))
+            {
+                try
+                {
+                    var path = Path.Combine(DirOf(id), Path.GetFileName(oldFile));
+                    if (File.Exists(path)) File.Delete(path);
+                }
+                catch (Exception ex)
+                {
+                    _log?.Invoke("delete bgm failed " + id + ": " + ex.Message);
+                }
+            }
+            AtomicFile.WriteJson(RecordPath(id), rec);
+            _log?.Invoke("motion bgm cleared " + id);
+            return rec;
+        }
+    }
+
+    /// <summary>Resolve the on-disk background music file of a motion for HTTP streaming.</summary>
+    public (string Path, string Mime, string FileName)? GetBgm(string id)
+    {
+        if (!IsValidId(id)) return null;
+        var rec = ReadRecord(id);
+        if (rec == null || string.IsNullOrEmpty(rec.BgmFile)) return null;
+        var safeName = Path.GetFileName(rec.BgmFile);
+        if (string.IsNullOrEmpty(safeName)) return null;
+        var full = Path.Combine(DirOf(id), safeName);
+        if (!File.Exists(full)) return null;
+        return (full, AudioMimeFor(safeName), safeName);
+    }
+
+    private static string AudioMimeFor(string fileName) => Path.GetExtension(fileName).ToLowerInvariant() switch
+    {
+        ".mp3" => "audio/mpeg",
+        ".wav" => "audio/wav",
+        ".ogg" => "audio/ogg",
+        ".m4a" => "audio/mp4",
+        ".aac" => "audio/aac",
+        ".flac" => "audio/flac",
+        ".opus" => "audio/ogg",
+        ".weba" => "audio/webm",
+        _ => "application/octet-stream",
+    };
 
     public object GetPayload(string id)
     {

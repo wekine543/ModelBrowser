@@ -353,6 +353,66 @@ public sealed class LocalServer : IAsyncDisposable
                     await WriteJsonAsync(res, 200, new { ok = true, id = motionId });
                     return;
                 }
+                if (seg.Length == 4 && seg[3] == "bgm")
+                {
+                    if (method == "GET" || method == "HEAD")
+                    {
+                        var bgm = _motions.GetBgm(motionId);
+                        if (bgm == null)
+                        {
+                            await WriteJsonAsync(res, 404, new { error = "该动作未绑定背景音乐" });
+                            return;
+                        }
+                        await ServeFileRangeAsync(ctx, bgm.Value.Path, bgm.Value.Mime);
+                        return;
+                    }
+                    if (method == "POST")
+                    {
+                        if (_motions.Get(motionId) == null)
+                        {
+                            await WriteJsonAsync(res, 404, new { error = "动作不存在" });
+                            return;
+                        }
+                        if (req.ContentLength64 > MotionStore.MaxBgmBytes)
+                        {
+                            await WriteJsonAsync(res, 400, new { error = "音乐文件过大（上限 200 MB）" });
+                            return;
+                        }
+                        var fileName = req.QueryString["name"] ?? "音乐";
+                        MotionRecord? updated;
+                        try
+                        {
+                            updated = _motions.SetBgm(motionId, fileName, req.InputStream, req.ContentLength64);
+                        }
+                        catch (ArgumentException ex)
+                        {
+                            await WriteJsonAsync(res, 400, new { error = ex.Message });
+                            return;
+                        }
+                        if (updated == null)
+                        {
+                            await WriteJsonAsync(res, 404, new { error = "动作不存在" });
+                            return;
+                        }
+                        ServerLog("motion bgm bound " + motionId + " " + updated.BgmName + " bytes=" + updated.BgmBytes);
+                        await WriteJsonAsync(res, 200, updated);
+                        return;
+                    }
+                    if (method == "DELETE")
+                    {
+                        var cleared = _motions.ClearBgm(motionId);
+                        if (cleared == null)
+                        {
+                            await WriteJsonAsync(res, 404, new { error = "动作不存在" });
+                            return;
+                        }
+                        ServerLog("motion bgm cleared " + motionId);
+                        await WriteJsonAsync(res, 200, cleared);
+                        return;
+                    }
+                    await MethodNotAllowedAsync(res);
+                    return;
+                }
                 if (seg.Length == 4 && seg[3] == "data" && method == "GET")
                 {
                     if (_motions.Get(motionId) == null)
@@ -570,6 +630,25 @@ public sealed class LocalServer : IAsyncDisposable
                     var targetSet = new HashSet<string>(targetNames, StringComparer.Ordinal);
                     var result = _materials.Paste(id, body, targetSet);
                     var stateResult = _viewerState.PasteStates(id, body, targetSet);
+                    string? sourceId = null;
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(body);
+                        if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                            doc.RootElement.TryGetProperty("sourceId", out var sidEl) &&
+                            sidEl.ValueKind == JsonValueKind.String)
+                        {
+                            sourceId = (sidEl.GetString() ?? "").Trim();
+                        }
+                    }
+                    catch (JsonException) { /* validated by the stores above */ }
+                    List<string>? sourceNames = null;
+                    if (sourceId != null && sourceId.Length > 0 && sourceId != id && _library.GetSummary(sourceId) != null)
+                    {
+                        try { sourceNames = GlbInspector.ReadMaterialNames(_library.GetGlbPath(sourceId)); }
+                        catch (InvalidDataException) { sourceNames = null; }
+                    }
+                    var hairResult = _viewerState.PasteHair(id, body, sourceNames, targetNames);
                     await WriteJsonAsync(res, 200, new
                     {
                         applied = result.Applied,
@@ -580,6 +659,11 @@ public sealed class LocalServer : IAsyncDisposable
                         states = stateResult.States,
                         statesSkipped = stateResult.Skipped,
                         statesMissing = stateResult.Missing,
+                        hairApplied = hairResult.Applied,
+                        hairSkipped = hairResult.SkippedNoHair,
+                        hairCurvesApplied = hairResult.CurvesApplied,
+                        hairCurveMaterials = hairResult.CurveMaterials,
+                        hairCurvesUnmatched = hairResult.CurvesUnmatched,
                     });
                     return;
                 }
@@ -1039,6 +1123,79 @@ public sealed class LocalServer : IAsyncDisposable
         await using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read,
             64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
         await fs.CopyToAsync(res.OutputStream, 64 * 1024);
+        res.Close();
+    }
+
+    /// <summary>Serve a file with single-range support so audio elements can loop and seek reliably.</summary>
+    private static async Task ServeFileRangeAsync(HttpListenerContext ctx, string fullPath, string mime)
+    {
+        var req = ctx.Request;
+        var res = ctx.Response;
+        if (!File.Exists(fullPath))
+        {
+            await WriteJsonAsync(res, 404, new { error = "文件不存在" });
+            return;
+        }
+        var total = new FileInfo(fullPath).Length;
+        long start = 0, end = total - 1;
+        var partial = false;
+        var range = req.Headers["Range"];
+        if (!string.IsNullOrEmpty(range) && range.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+        {
+            var spec = range["bytes=".Length..].Split(',')[0].Trim();
+            var dash = spec.IndexOf('-');
+            if (dash >= 0)
+            {
+                var a = spec[..dash].Trim();
+                var b = spec[(dash + 1)..].Trim();
+                if (a.Length == 0 && long.TryParse(b, out var suffix) && suffix > 0)
+                {
+                    start = Math.Max(0, total - suffix);
+                    end = total - 1;
+                    partial = true;
+                }
+                else if (long.TryParse(a, out var sa))
+                {
+                    start = sa;
+                    end = b.Length > 0 && long.TryParse(b, out var sb) ? sb : total - 1;
+                    if (end >= total) end = total - 1;
+                    partial = true;
+                }
+            }
+        }
+        if (total <= 0 || (partial && (start < 0 || start > end || start >= total)))
+        {
+            res.StatusCode = 416;
+            res.Headers["Content-Range"] = "bytes */" + total;
+            res.ContentLength64 = 0;
+            res.Close();
+            return;
+        }
+        var len = end - start + 1;
+        res.StatusCode = partial ? 206 : 200;
+        res.ContentType = mime;
+        res.Headers["Accept-Ranges"] = "bytes";
+        if (partial) res.Headers["Content-Range"] = "bytes " + start + "-" + end + "/" + total;
+        res.Headers["Cache-Control"] = "no-store";
+        res.ContentLength64 = len;
+        if (string.Equals(req.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
+        {
+            res.Close();
+            return;
+        }
+        await using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+            64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        fs.Seek(start, SeekOrigin.Begin);
+        var buf = new byte[64 * 1024];
+        long remaining = len;
+        while (remaining > 0)
+        {
+            var want = (int)Math.Min(buf.Length, remaining);
+            var n = await fs.ReadAsync(buf.AsMemory(0, want));
+            if (n <= 0) break;
+            await res.OutputStream.WriteAsync(buf.AsMemory(0, n));
+            remaining -= n;
+        }
         res.Close();
     }
 

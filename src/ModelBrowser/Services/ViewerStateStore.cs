@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace ModelBrowser.Services;
 
@@ -25,6 +26,16 @@ public sealed class ViewerStatePasteResult
     public List<string> States { get; set; } = new();
     public List<string> Skipped { get; set; } = new();
     public List<string> Missing { get; set; } = new();
+}
+
+/// <summary>Outcome of pasting copied hair physics settings onto another model.</summary>
+public sealed class HairPasteResult
+{
+    public bool Applied { get; set; }
+    public bool SkippedNoHair { get; set; }
+    public int CurvesApplied { get; set; }
+    public List<string> CurveMaterials { get; set; } = new();
+    public List<string> CurvesUnmatched { get; set; } = new();
 }
 
 /// <summary>
@@ -197,6 +208,152 @@ public sealed class ViewerStateStore
                              " skipped=" + result.Skipped.Count);
             }
         }
+        return result;
+    }
+
+    private static readonly Regex HairMaterialPattern = new("^hair(\\d+)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>Hair physics attaches to GLB materials named hairNN...; NN is the viewer's hair system index.</summary>
+    public static bool TryGetHairSystem(string? materialName, out int system)
+    {
+        system = -1;
+        if (string.IsNullOrWhiteSpace(materialName)) return false;
+        var m = HairMaterialPattern.Match(materialName.Trim());
+        if (!m.Success) return false;
+        return int.TryParse(m.Groups[1].Value, out system) && system >= 0;
+    }
+
+    /// <summary>
+    /// Apply copied hair physics settings to this model's viewer state: the global
+    /// physics parameters are replaced, and each copied per-material stiffness curve
+    /// is written only to a hair material on this model with the same material id
+    /// (GLB material name). Curves whose material id is missing are reported and
+    /// skipped; target hair materials without a matching source curve keep theirs.
+    /// </summary>
+    public HairPasteResult PasteHair(string id, string json, IReadOnlyCollection<string>? sourceMaterials, IReadOnlyCollection<string>? targetMaterials)
+    {
+        ViewerStateData? incoming;
+        try
+        {
+            incoming = JsonSerializer.Deserialize<ViewerStateData>(json, AtomicFile.JsonRead);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("头发物理配置 JSON 解析失败：" + ex.Message);
+        }
+        var sourceHair = incoming?.Hair;
+        var result = new HairPasteResult();
+        if (sourceHair == null) return result;
+
+        var targetNames = new HashSet<string>(StringComparer.Ordinal);
+        var targetHair = new List<(string Name, int System)>();
+        if (targetMaterials != null)
+        {
+            foreach (var raw in targetMaterials)
+            {
+                var name = (raw ?? "").Trim();
+                if (name.Length == 0) continue;
+                targetNames.Add(name);
+                if (TryGetHairSystem(name, out int sys)) targetHair.Add((name, sys));
+            }
+        }
+        if (targetHair.Count == 0)
+        {
+            result.SkippedNoHair = true;
+            return result;
+        }
+
+        var norm = HairConfig.Normalize(sourceHair);
+        var sourceBySystem = new Dictionary<int, List<string>>();
+        if (sourceMaterials != null)
+        {
+            foreach (var raw in sourceMaterials)
+            {
+                var name = (raw ?? "").Trim();
+                if (name.Length == 0 || !TryGetHairSystem(name, out int sys)) continue;
+                if (!sourceBySystem.TryGetValue(sys, out var list))
+                {
+                    list = new List<string>();
+                    sourceBySystem[sys] = list;
+                }
+                if (!list.Contains(name)) list.Add(name);
+            }
+        }
+
+        lock (_gate)
+        {
+            var current = Get(id);
+            var curves = new Dictionary<string, double[]>();
+            if (current.Hair?.Curves != null)
+            {
+                foreach (var kv in current.Hair.Curves) curves[kv.Key] = kv.Value.ToArray();
+            }
+            if (norm.Curves != null)
+            {
+                foreach (var kv in norm.Curves)
+                {
+                    if (!int.TryParse(kv.Key, out int sys) || kv.Value == null) continue;
+                    if (sourceBySystem.TryGetValue(sys, out var srcNames))
+                    {
+                        foreach (var srcName in srcNames)
+                        {
+                            if (targetNames.Contains(srcName) && TryGetHairSystem(srcName, out int targetSys))
+                            {
+                                curves[targetSys.ToString()] = kv.Value.ToArray();
+                                if (!result.CurveMaterials.Contains(srcName)) result.CurveMaterials.Add(srcName);
+                                result.CurvesApplied++;
+                            }
+                            else if (!result.CurvesUnmatched.Contains(srcName))
+                            {
+                                result.CurvesUnmatched.Add(srcName);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // Source GLB unavailable: fall back to the same hair system index
+                        // when the target has exactly one hair material for it.
+                        var matches = targetHair.Where(x => x.System == sys).Select(x => x.Name).ToList();
+                        if (matches.Count == 1)
+                        {
+                            curves[sys.ToString()] = kv.Value.ToArray();
+                            if (!result.CurveMaterials.Contains(matches[0])) result.CurveMaterials.Add(matches[0]);
+                            result.CurvesApplied++;
+                        }
+                        else
+                        {
+                            var key = "hair" + sys.ToString("00");
+                            if (!result.CurvesUnmatched.Contains(key)) result.CurvesUnmatched.Add(key);
+                        }
+                    }
+                }
+            }
+
+            var merged = new HairConfig
+            {
+                Gravity = norm.Gravity,
+                Weight = norm.Weight,
+                Air = norm.Air,
+                Swing = norm.Swing,
+                Collide = norm.Collide,
+                HeadRadius = norm.HeadRadius,
+                BodyRadius = norm.BodyRadius,
+                Curves = curves.Count > 0 ? curves : null,
+            };
+            current.Hair = merged;
+            var path = ModelPath(id);
+            if (current.Hidden.Count == 0 && current.States.Count == 0 && !current.Collapsed && current.Hair == null)
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+            else
+            {
+                AtomicFile.WriteJson(path, current);
+            }
+            result.Applied = true;
+        }
+        _log?.Invoke("pasted hair physics " + id + " curves=" + result.CurvesApplied +
+                     " unmatched=" + result.CurvesUnmatched.Count);
         return result;
     }
 
