@@ -3,6 +3,7 @@
 
   var params = new URLSearchParams(location.search);
   var isThumb = params.get('thumb') === '1';
+  window.__MB_DQS = params.get('dqs') !== '0';
   var token = window.__MB_TOKEN__ || params.get('t') || '';
   var pathMatch = location.pathname.match(/^\/view\/([^\/]+)\/?$/);
   var modelId = pathMatch ? decodeURIComponent(pathMatch[1]) : (params.get('id') || '');
@@ -311,6 +312,8 @@
   var animClipIndex = -1;
   var animPlaying = false;
   var rigState = null;
+  var elbowState = null;
+  var twistState = null;
   var extMotions = null;
   var extMotionCache = {};
   var extMotionPending = false;
@@ -1841,6 +1844,8 @@
     animClipIndex = -1;
     animPlaying = false;
     rigState = null;
+    elbowState = null;
+    twistState = null;
     extMotions = null;
     extMotionCache = {};
     extMotionPending = false;
@@ -2733,6 +2738,7 @@
       // the head moves and the highlight floats off the face.
       mesh = new THREE.SkinnedMesh(u.mesh.geometry, om);
       mesh.bind(u.mesh.skeleton, u.mesh.bindMatrix, u.mesh.bindMode);
+      if (window.MBDqsSkinning) window.MBDqsSkinning.enableMesh(mesh, om);
     } else {
       mesh = new THREE.Mesh(u.mesh.geometry, om);
     }
@@ -3881,6 +3887,27 @@
     $('hudMeta').textContent = fmtNum(tris) + ' 三角面 · ' + fmtNum(verts) + ' 顶点 · ' + fmtNum(meshes) + ' 网格';
   }
 
+  // Body / clothing skinning pipeline: optional elbow weight refinement,
+  // volume-preserving DQS skinning and elbow corrective morph targets.
+  function setupSkinPipeline() {
+    elbowState = null;
+    twistState = null;
+    var audit = { dqs: window.__MB_DQS !== false, refinedVerts: 0, refinedMeshes: 0,
+                  morphAdded: 0, morphAttached: 0, morphMeshes: 0 };
+    window.__MB_SKIN_AUDIT = audit;
+    if (!model) return;
+    model.traverse(function (o) {
+      if (!o.isSkinnedMesh) return;
+      if (window.MBDqsSkinning) window.MBDqsSkinning.enableMesh(o, o.material);
+    });
+    if (!rigState || !rigState.rig || !window.MBElbowTools) return;
+    window.MBElbowTools.refineWeights(model, rigState, audit);
+    if (!isThumb) elbowState = window.MBElbowTools.setupCorrectives(model, rigState, audit);
+    window.__MB_ELBOW = elbowState;
+    twistState = window.MBElbowTools.setupTwistHelpers(model, rigState, audit);
+    window.__MB_TWIST = twistState;
+  }
+
   function onModelLoaded(gltf) {
     hideErr();
     clearAnimations();
@@ -3916,6 +3943,7 @@
 
     setupAnimations(gltf);
     setupHairSystem(gltf);
+    setupSkinPipeline();
     if (!isThumb) {
       buildMaterialPanel(model, modelId);
       $('matPanel').classList.add('show');
@@ -4109,6 +4137,8 @@
     var dt = lastTickMs ? Math.min(0.05, (nowMs - lastTickMs) / 1000) : 0;
     lastTickMs = nowMs;
     if (animMixer && animPlaying && veilRevealed) animMixer.update(dt);
+    if (twistState && window.MBElbowTools) window.MBElbowTools.updateTwistHelpers(twistState);
+    if (elbowState && window.MBElbowTools) window.MBElbowTools.update(elbowState);
     applyKeyboardView(dt);
     updateHairPhysics(dt);
     controls.update();
