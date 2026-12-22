@@ -4,6 +4,9 @@
   var params = new URLSearchParams(location.search);
   var isThumb = params.get('thumb') === '1';
   window.__MB_DQS = params.get('dqs') !== '0';
+  var hairFreeze = params.get('hairfreeze') === '1';
+  var hairDebugBones = params.get('debug') === 'hair';
+  var hairWorkerAllowed = params.get('hairworker') !== '0';
   var token = window.__MB_TOKEN__ || params.get('t') || '';
   var pathMatch = location.pathname.match(/^\/view\/([^\/]+)\/?$/);
   var modelId = pathMatch ? decodeURIComponent(pathMatch[1]) : (params.get('id') || '');
@@ -349,6 +352,9 @@
   // pushed out of the body colliders. All tuning is saved per model in
   // viewer.json (hair field).
   var hairSystem = null;
+  var hairDriver = null;
+  var hairWorkerState = null;
+  var hairColsBuf = null;
   var hairPhysicsOn = true;
   var HAIR_STEP = 1 / 120;
   var HAIR_MAX_SUBSTEPS = 4;
@@ -418,6 +424,9 @@
   var _hq1 = new THREE.Quaternion();
   var _hq2 = new THREE.Quaternion();
   var _hqW = new THREE.Quaternion();
+  var _hm1 = new THREE.Matrix4();
+  var _hm2 = new THREE.Matrix4();
+  var _hskM = new THREE.Matrix4();
 
   function hairClamp(v, lo, hi, fb) {
     v = parseFloat(v);
@@ -692,6 +701,9 @@
   }
 
   function clearHairSystem() {
+    stopHairWorkers();
+    hairDriver = null;
+    hairColsBuf = null;
     hairSystem = null;
     hairCurveEditors = [];
     if ($('hpRow')) $('hpRow').hidden = true;
@@ -1306,6 +1318,533 @@
     }
   }
 
+  // ---- hair bone driver: detach hair bones from the scene graph, custom
+  // skeleton.update, and Web Worker physics --------------------------------
+  // Hair chains are flat root bones (10k+ on long-hair models). Keeping them
+  // in the scene graph made every frame pay updateMatrixWorld for all of them
+  // plus Skeleton.update's matrix multiply for every hair joint. Instead:
+  //   * hair bones are removed from the scene graph and never traversed;
+  //   * the skeleton update is overridden to write body bones only;
+  //   * hair skin matrices (world * inverse bind) are produced by the hair
+  //     worker(s) (or locally on fallback) and copied straight into
+  //     skeleton.boneMatrices.
+  function setupHairBoneDriver() {
+    hairDriver = null;
+    var hs = hairSystem;
+    var empty = { disabled: true, joints: [], chainOffset: [], totalJoints: 0, skels: [] };
+    if (!hs || !model) { hairDriver = empty; return; }
+    var hairSet = {};
+    var hairNames = {};
+    var joints = [];
+    var chainOffset = [];
+    for (var ci = 0; ci < hs.chains.length; ci++) {
+      var ch = hs.chains[ci];
+      chainOffset.push(joints.length);
+      for (var j = 0; j < ch.rest.length; j++) {
+        var b = ch.bones[j] || null;
+        if (b) { hairSet[b.uuid] = b; if (b.name) hairNames[b.name] = 1; }
+        joints.push({ bone: b, targets: [], chain: ci, joint: j });
+      }
+    }
+    // Embedded clips animating hair joints need the bones in the normal scene
+    // graph; keep the old path in that (currently unused) case.
+    var clips = hs.__clips || null;
+    if (clips && clips.length) {
+      for (var a = 0; a < clips.length; a++) {
+        var tracks = clips[a].tracks || [];
+        for (var t = 0; t < tracks.length; t++) {
+          var tn = String(tracks[t].name || '');
+          var dot = tn.lastIndexOf('.');
+          if (dot > 0 && hairNames[tn.slice(0, dot)]) { hairDriver = empty; return; }
+        }
+      }
+    }
+    // Only flat root bones can be detached safely (local TRS = world TRS).
+    for (var hk in hairSet) {
+      var hb = hairSet[hk];
+      if (hb.parent && hb.parent !== model) { hairDriver = empty; return; }
+    }
+    var skels = [];
+    model.traverse(function (o) {
+      if (!o.isSkinnedMesh || !o.skeleton) return;
+      if (skels.indexOf(o.skeleton) < 0) skels.push(o.skeleton);
+    });
+    if (!skels.length) { hairDriver = empty; return; }
+    var anyHair = false;
+    for (var si = 0; si < skels.length; si++) {
+      var sk = skels[si];
+      var idxByBone = {};
+      for (var k = 0; k < sk.bones.length; k++) {
+        var sb = sk.bones[k];
+        if (sb && hairSet[sb.uuid]) { idxByBone[sb.uuid] = k; anyHair = true; }
+      }
+      sk.__mbHairIdx = idxByBone;
+    }
+    if (!anyHair) { hairDriver = empty; return; }
+    for (var ji = 0; ji < joints.length; ji++) {
+      var bj = joints[ji].bone;
+      if (!bj) continue;
+      for (var sj = 0; sj < skels.length; sj++) {
+        var idx = skels[sj].__mbHairIdx[bj.uuid];
+        if (idx !== undefined) joints[ji].targets.push({ sk: skels[sj], idx: idx });
+      }
+    }
+    // Ensure boneMatrices is the final texture-sized array before caching refs.
+    for (var ss = 0; ss < skels.length; ss++) {
+      var sk2 = skels[ss];
+      if (!sk2.boneTexture && sk2.computeBoneTexture) sk2.computeBoneTexture();
+      (function (skel, hide) {
+        var body = [];
+        for (var kb = 0; kb < skel.bones.length; kb++) {
+          var bb = skel.bones[kb];
+          if (bb && hide[bb.uuid] === kb) continue;
+          body.push(kb);
+        }
+        skel.update = function () {
+          var bm = this.boneMatrices, bs = this.bones, inv = this.boneInverses;
+          for (var bi = 0; bi < body.length; bi++) {
+            var idx2 = body[bi];
+            var bone = bs[idx2];
+            if (bone) _hskM.multiplyMatrices(bone.matrixWorld, inv[idx2]).toArray(bm, idx2 * 16);
+          }
+          if (this.boneTexture) this.boneTexture.needsUpdate = true;
+        };
+      })(sk2, sk2.__mbHairIdx);
+    }
+    // Detach hair bones from the scene graph (skip 10k nodes per frame).
+    for (var dk in hairSet) {
+      var db = hairSet[dk];
+      if (db.parent) db.parent.remove(db);
+    }
+    // Fast matrix path: hair joints contiguous & in chain order inside a skin
+    // (true for exported long-hair models: hair joints start after the body).
+    var fastMat = null;
+    if (joints.length && joints[0].targets.length === 1) {
+      var fSk = joints[0].targets[0].sk, fBase = joints[0].targets[0].idx;
+      var fastOk = true;
+      for (var fi = 0; fi < joints.length; fi++) {
+        var ft = joints[fi].targets;
+        if (ft.length !== 1 || ft[0].sk !== fSk || ft[0].idx !== fBase + fi) { fastOk = false; break; }
+      }
+      if (fastOk) fastMat = { sk: fSk, base: fBase };
+    }
+    hairDriver = {
+      disabled: false,
+      joints: joints,
+      chainOffset: chainOffset,
+      totalJoints: joints.length,
+      skels: skels,
+      fastMat: fastMat
+    };
+  }
+
+  // Compose hair skin matrices from bone local/world TRS (main-thread path and
+  // physics-off poses). Worker snapshots write matrices directly instead.
+  function syncHairBoneMatrices() {
+    var drv = hairDriver;
+    if (!drv || drv.disabled || !drv.joints) return;
+    var joints = drv.joints;
+    for (var i = 0; i < joints.length; i++) {
+      var jt = joints[i];
+      if (!jt.targets.length) continue;
+      var b = jt.bone;
+      if (!b) continue;
+      _hm1.compose(b.position, b.quaternion, b.scale);
+      for (var t = 0; t < jt.targets.length; t++) {
+        var tg = jt.targets[t];
+        _hm2.multiplyMatrices(_hm1, tg.sk.boneInverses[tg.idx]);
+        _hm2.toArray(tg.sk.boneMatrices, tg.idx * 16);
+      }
+    }
+  }
+
+  function stopHairWorkers() {
+    var st = hairWorkerState;
+    if (!st) return;
+    if (st.workers) {
+      for (var i = 0; i < st.workers.length; i++) {
+        try {
+          st.workers[i].onmessage = null;
+          st.workers[i].onerror = null;
+          st.workers[i].terminate();
+        } catch (e) { /* ignore */ }
+      }
+    }
+    hairWorkerState = null;
+  }
+
+  function hairWorkerInfo() {
+    var st = hairWorkerState;
+    if (!st) return { available: false, mode: 'none', workers: 0 };
+    return {
+      available: true,
+      allowed: !!st.allowed,
+      mode: st.active ? 'worker' : (st.failed ? 'fallback' : 'starting'),
+      workers: st.workers ? st.workers.length : 0,
+      ready: !!st.ready,
+      failed: !!st.failed,
+      error: st.error || '',
+      totalJoints: st.totalJoints,
+      framesSent: st.framesSent,
+      framesApplied: st.framesApplied,
+      readyMs: st.readyMs,
+      lastFrameMs: st.lastFrameMs,
+      fastMat: !!(hairDriver && hairDriver.fastMat)
+    };
+  }
+
+  function hairWorkerFail(message) {
+    var st = hairWorkerState;
+    if (!st || st.failed) return;
+    st.failed = true;
+    st.active = false;
+    st.error = String(message || 'worker failed');
+    st.pendingReset = false;
+    st.inFlight = false;
+    if (st.workers) {
+      for (var i = 0; i < st.workers.length; i++) {
+        try {
+          st.workers[i].onmessage = null;
+          st.workers[i].onerror = null;
+          st.workers[i].terminate();
+        } catch (e) { /* ignore */ }
+      }
+    }
+    st.workers = [];
+    if (hairSystem && hairDriver && !hairDriver.disabled) resetHairToHead();
+  }
+
+  function buildHairWorkerInit(hs, drv, c0, c1) {
+    var nCols = hs.colliders.length;
+    var chains = [];
+    for (var ci = c0; ci < c1; ci++) {
+      var ch = hs.chains[ci];
+      var n = ch.rest.length, m = Math.max(0, n - 1);
+      var rest = new Float64Array(n * 3);
+      var segLen = new Float64Array(m);
+      var segDir = new Float64Array(m * 3);
+      var reff = new Float64Array(n * nCols);
+      var restDir = new Float64Array(n * 3);
+      for (var j = 0; j < n; j++) {
+        rest[j * 3] = ch.rest[j].x;
+        rest[j * 3 + 1] = ch.rest[j].y;
+        rest[j * 3 + 2] = ch.rest[j].z;
+        var row = ch.reff && ch.reff[j];
+        if (row) for (var c = 0; c < nCols; c++) reff[j * nCols + c] = row[c] || 0;
+        var dx, dy, dz;
+        if (j < n - 1) {
+          dx = ch.rest[j + 1].x - ch.rest[j].x;
+          dy = ch.rest[j + 1].y - ch.rest[j].y;
+          dz = ch.rest[j + 1].z - ch.rest[j].z;
+        } else {
+          dx = ch.rest[j].x - ch.rest[j - 1].x;
+          dy = ch.rest[j].y - ch.rest[j - 1].y;
+          dz = ch.rest[j].z - ch.rest[j - 1].z;
+        }
+        var dl = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (dl > 1e-12) { dx /= dl; dy /= dl; dz /= dl; } else { dx = 0; dy = -1; dz = 0; }
+        restDir[j * 3] = dx; restDir[j * 3 + 1] = dy; restDir[j * 3 + 2] = dz;
+      }
+      for (var s = 0; s < m; s++) {
+        segLen[s] = ch.seg[s].len;
+        segDir[s * 3] = ch.seg[s].dir.x;
+        segDir[s * 3 + 1] = ch.seg[s].dir.y;
+        segDir[s * 3 + 2] = ch.seg[s].dir.z;
+      }
+      var ibm = new Float64Array(n * 16);
+      var bscale = new Float64Array(n * 3);
+      var baseJoint = drv.chainOffset[ci];
+      for (var jj = 0; jj < n; jj++) {
+        var jt = drv.joints[baseJoint + jj];
+        var tg = jt && jt.targets.length ? jt.targets[0] : null;
+        if (tg) {
+          var el = tg.sk.boneInverses[tg.idx].elements;
+          for (var kk = 0; kk < 16; kk++) ibm[jj * 16 + kk] = el[kk];
+        } else {
+          ibm[jj * 16] = 1; ibm[jj * 16 + 5] = 1; ibm[jj * 16 + 10] = 1; ibm[jj * 16 + 15] = 1;
+        }
+        var b = jt ? jt.bone : null;
+        bscale[jj * 3] = b ? b.scale.x : 1;
+        bscale[jj * 3 + 1] = b ? b.scale.y : 1;
+        bscale[jj * 3 + 2] = b ? b.scale.z : 1;
+      }
+      chains.push({
+        n: n, system: ch.system | 0, micro: !!ch.micro,
+        rest: rest, segLen: segLen, segDir: segDir, reff: reff,
+        restDir: restDir, ibm: ibm, scale: bscale
+      });
+    }
+    return {
+      type: 'init', scale: hs.scale, nCols: nCols, start: c0, end: c1,
+      headRestP: [hs.headRestP.x, hs.headRestP.y, hs.headRestP.z],
+      chains: chains
+    };
+  }
+
+  function packHairCols(hs, buf) {
+    var cols = hs.colliders;
+    for (var c = 0; c < cols.length; c++) {
+      var col = cols[c], o = c * 20;
+      buf[o] = col.kind;
+      buf[o + 1] = col.grp === 'head' ? 1 : 0;
+      buf[o + 2] = col.r || 0;
+      buf[o + 3] = col.rx || 0;
+      buf[o + 4] = col.ry || 0;
+      buf[o + 5] = col.rz || 0;
+      buf[o + 6] = col.pa.x; buf[o + 7] = col.pa.y; buf[o + 8] = col.pa.z;
+      if (col.pb) { buf[o + 9] = col.pb.x; buf[o + 10] = col.pb.y; buf[o + 11] = col.pb.z; }
+      else { buf[o + 9] = 0; buf[o + 10] = 0; buf[o + 11] = 0; }
+      var a = col.a;
+      if (a && a.dq) {
+        buf[o + 12] = a.dq.x; buf[o + 13] = a.dq.y; buf[o + 14] = a.dq.z; buf[o + 15] = a.dq.w;
+        buf[o + 16] = a.invDq.x; buf[o + 17] = a.invDq.y; buf[o + 18] = a.invDq.z; buf[o + 19] = a.invDq.w;
+      } else {
+        buf[o + 12] = 0; buf[o + 13] = 0; buf[o + 14] = 0; buf[o + 15] = 1;
+        buf[o + 16] = 0; buf[o + 17] = 0; buf[o + 18] = 0; buf[o + 19] = 1;
+      }
+    }
+  }
+
+  function hairFramePayload(type, dt) {
+    var hs = hairSystem, st = hairWorkerState;
+    updateHairFrame(true);
+    var nCols = hs.colliders.length;
+    if (!hairColsBuf || hairColsBuf.length !== nCols * 20) hairColsBuf = new Float64Array(nCols * 20);
+    packHairCols(hs, hairColsBuf);
+    return {
+      type: type, seq: ++st.seq, dt: dt,
+      hpx: hs.head.position.x, hpy: hs.head.position.y, hpz: hs.head.position.z,
+      qdx: hs.qd.x, qdy: hs.qd.y, qdz: hs.qd.z, qdw: hs.qd.w,
+      cols: hairColsBuf,
+      headRad: Math.max(0.05, Math.min(hairSliderMax.headRadius, hairCfg.headRadius)),
+      bodyRad: Math.max(0.05, Math.min(hairSliderMax.bodyRadius, hairCfg.bodyRadius)),
+      cfg: {
+        gravity: hairCfg.gravity,
+        weight: Math.max(0.1, Math.min(hairSliderMax.weight, hairCfg.weight)),
+        air: hairCfg.air,
+        swing: Math.max(0, Math.min(hairSliderMax.swing, hairCfg.swing)),
+        collide: Math.max(0, Math.min(hairSliderMax.collide, hairCfg.collide))
+      },
+      curves: hairCfg.curves
+    };
+  }
+
+  function postHairToWorkers(msg) {
+    var st = hairWorkerState;
+    if (!st || !st.workers || !st.workers.length) return;
+    st.framesSent++;
+    st.inFlight = true;
+    st.inFlightSeq = msg.seq;
+    st.acksLeft = st.workers.length;
+    for (var i = 0; i < st.workers.length; i++) {
+      try {
+        st.workers[i].postMessage(msg);
+      } catch (e) {
+        hairWorkerFail(e && e.message ? e.message : String(e));
+        return;
+      }
+    }
+  }
+
+  function sendHairWorkerReset() {
+    postHairToWorkers(hairFramePayload('reset', 0));
+  }
+
+  function sendHairWorkerStep(dt) {
+    postHairToWorkers(hairFramePayload('frame', dt));
+  }
+
+  function applyHairSnapshot(msg) {
+    var hs = hairSystem, drv = hairDriver;
+    if (!hs || !drv || drv.disabled) return;
+    var start = msg.start | 0, end = msg.end | 0;
+    if (end > hs.chains.length) end = hs.chains.length;
+    if (start < 0 || start >= end) return;
+    var pts = msg.pts, quats = msg.quats, mats = msg.mats;
+    if (!pts || !quats || !mats) return;
+    var pi = 0, qi = 0, mi = 0;
+    var baseJoint = drv.chainOffset[start];
+    var joints = drv.joints;
+    var fast = drv.fastMat;
+    if (fast) {
+      var expLen = (drv.chainOffset[end] - baseJoint) * 16;
+      if (mats.length === expLen) {
+        fast.sk.boneMatrices.set(mats, (fast.base + baseJoint) * 16);
+        if (!hairDebugBones) return;
+      } else {
+        fast = null;
+      }
+    }
+    for (var ci = start; ci < end; ci++) {
+      var ch = hs.chains[ci];
+      var n = ch.rest.length;
+      var bones = ch.bones, cur = ch.cur;
+      for (var j = 0; j < n; j++) {
+        var x = pts[pi], y = pts[pi + 1], z = pts[pi + 2];
+        pi += 3;
+        var cv = cur[j];
+        cv.x = x; cv.y = y; cv.z = z;
+        var b = bones[j];
+        if (b) {
+          b.position.x = x; b.position.y = y; b.position.z = z;
+          var bq = b.quaternion;
+          // Bypass Quaternion setters (they sync Object3D Euler angles per bone).
+          bq._x = quats[qi]; bq._y = quats[qi + 1];
+          bq._z = quats[qi + 2]; bq._w = quats[qi + 3];
+        }
+        qi += 4;
+        if (!fast) {
+          var jt = joints[baseJoint + j];
+          if (jt && jt.targets.length) {
+            for (var t = 0; t < jt.targets.length; t++) {
+              var tg = jt.targets[t];
+              var bm = tg.sk.boneMatrices, off = tg.idx * 16;
+              for (var k = 0; k < 16; k++) bm[off + k] = mats[mi + k];
+            }
+          }
+        }
+        mi += 16;
+      }
+      baseJoint += n;
+    }
+  }
+
+  function onHairWorkerMessage(worker, msg) {
+    var st = hairWorkerState;
+    if (!st || !msg) return;
+    if (msg.type === 'ready') {
+      st.readyCount++;
+      if (st.readyCount >= st.workers.length && !st.failed) {
+        st.ready = true;
+        st.active = true;
+        st.readyMs = Math.round(performance.now() - st.readyStart);
+        if (!st.inFlight) {
+          st.pendingReset = false;
+          sendHairWorkerReset();
+        } else {
+          st.pendingReset = true;
+        }
+      }
+      return;
+    }
+    if (msg.type === 'error') {
+      hairWorkerFail(msg.message || '头发物理线程出错');
+      return;
+    }
+    if (msg.type !== 'snap') return;
+    if (!hairWorkerState || !hairSystem || !hairDriver) return;
+    if (msg.seq === st.inFlightSeq) {
+      var t0 = performance.now();
+      applyHairSnapshot(msg);
+      st.lastFrameMs = Math.round((performance.now() - t0) * 100) / 100;
+      st.framesApplied++;
+      if (msg.pts && msg.pts.buffer) {
+        try {
+          worker.postMessage({ type: 'recycle', bufs: [msg.pts, msg.quats, msg.mats] },
+            [msg.pts.buffer, msg.quats.buffer, msg.mats.buffer]);
+        } catch (e) { /* ignore */ }
+      }
+      st.acksLeft--;
+      if (st.acksLeft <= 0) {
+        st.inFlight = false;
+        if (st.pendingReset) {
+          st.pendingReset = false;
+          st.pendingDt = 0;
+          sendHairWorkerReset();
+        }
+      }
+    }
+  }
+
+  function startHairWorkers() {
+    stopHairWorkers();
+    hairColsBuf = null;
+    var hs = hairSystem, drv = hairDriver;
+    if (!hs || !drv || drv.disabled || !drv.joints.length) return;
+    var st = {
+      allowed: hairWorkerAllowed,
+      active: false, ready: false, failed: false, error: '',
+      workers: [], slices: [], totalJoints: drv.totalJoints,
+      readyCount: 0, readyStart: performance.now(), readyMs: 0,
+      seq: 0, inFlight: false, inFlightSeq: 0, acksLeft: 0,
+      pendingReset: false, pendingDt: 0,
+      framesSent: 0, framesApplied: 0, lastFrameMs: 0
+    };
+    hairWorkerState = st;
+    if (!hairWorkerAllowed) { st.failed = true; return; }
+    if (typeof Worker === 'undefined') { st.failed = true; st.error = 'Worker unavailable'; return; }
+    var chainCount = hs.chains.length;
+    if (chainCount < 8 || st.totalJoints < 240) { st.failed = true; return; }
+    var hw = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+    var want = parseInt(params.get('hairworkers') || '', 10);
+    if (!(want >= 1)) want = Math.min(6, Math.max(2, Math.round(hw / 2)));
+    var nW = Math.max(1, Math.min(want, chainCount));
+    // Split into contiguous slices balanced by joint count.
+    var slices = [];
+    var target = st.totalJoints / nW;
+    var start = 0, acc = 0, nextCut = target;
+    for (var ci = 0; ci < chainCount; ci++) {
+      acc += hs.chains[ci].rest.length;
+      if (acc >= nextCut && slices.length < nW - 1 && ci < chainCount - 1) {
+        slices.push([start, ci + 1]);
+        start = ci + 1;
+        nextCut += target;
+      }
+    }
+    slices.push([start, chainCount]);
+    st.slices = slices;
+    for (var si = 0; si < slices.length; si++) {
+      var range = slices[si];
+      var w;
+      try {
+        w = new Worker('/js/hair-worker.js');
+      } catch (e) {
+        hairWorkerFail(e && e.message ? e.message : '无法创建头发物理线程');
+        return;
+      }
+      st.workers.push(w);
+      (function (worker, c0, c1) {
+        worker.onmessage = function (ev) { onHairWorkerMessage(worker, ev.data); };
+        worker.onerror = function (ev) {
+          hairWorkerFail((ev && ev.message) ? ev.message : '头发物理线程启动失败');
+        };
+        try {
+          worker.postMessage(buildHairWorkerInit(hs, drv, c0, c1));
+        } catch (e2) {
+          hairWorkerFail(e2 && e2.message ? e2.message : '头发物理线程初始化失败');
+        }
+      })(w, range[0], range[1]);
+    }
+  }
+
+  function hairPoseHash() {
+    var h = 0;
+    function add(v) { h = (Math.imul(h, 31) + (Math.round(v * 1e5) | 0)) | 0; }
+    var hs = hairSystem;
+    if (!hs) return 0;
+    var hp = hs.head.position, hq = hs.head.quaternion;
+    add(hp.x); add(hp.y); add(hp.z);
+    add(hq.x); add(hq.y); add(hq.z); add(hq.w);
+    for (var i = 0; i < hs.animBones.length; i++) {
+      var b = hs.animBones[i], p = b.obj.position, q = b.obj.quaternion;
+      add(p.x); add(p.y); add(p.z);
+      add(q.x); add(q.y); add(q.z); add(q.w);
+    }
+    add(hairCfg.gravity); add(hairCfg.weight); add(hairCfg.air); add(hairCfg.swing); add(hairCfg.collide);
+    add(hairCfg.headRadius); add(hairCfg.bodyRadius);
+    add(hairSliderMax.headRadius); add(hairSliderMax.bodyRadius);
+    var keys = Object.keys(hairCfg.curves).sort();
+    add(keys.length);
+    for (var k = 0; k < keys.length; k++) {
+      var arr = hairCfg.curves[keys[k]];
+      for (var c = 0; c < 5; c++) add(parseFloat(arr && arr[c]) || 0);
+      for (var s = 0; s < keys[k].length; s++) add(keys[k].charCodeAt(s));
+    }
+    return h;
+  }
+
+  window.__MB_HAIR_WORKER_INFO = hairWorkerInfo;
+
   function writeHairBones() {
     var hs = hairSystem;
     if (!hs) return;
@@ -1328,9 +1867,11 @@
           if (_hv2.lengthSq() > 1e-12) _hv2.normalize(); else _hv2.copy(_hv1);
         }
         _hqW.setFromUnitVectors(_hv1, _hv2);
-        b.quaternion.copy(_hqW);
+        var bq = b.quaternion;
+        bq._x = _hqW._x; bq._y = _hqW._y; bq._z = _hqW._z; bq._w = _hqW._w;
       }
     }
+    syncHairBoneMatrices();
   }
 
   function setupHairSystem(gltf) {
@@ -1514,18 +2055,21 @@
       animBones: built.animBones,
       scale: built.scale,
       qd: new THREE.Quaternion(),
-      invHeadRestQ: headRestQ.clone().invert()
+      invHeadRestQ: headRestQ.clone().invert(),
+      __clips: (gltf && gltf.animations) || null
     };
-    if (params.get('debug') === 'hair') window.__MB_HAIR = hairSystem;
+    if (hairDebugBones) window.__MB_HAIR = hairSystem;
     if ($('hpRow')) $('hpRow').hidden = false;
     if ($('hpOn')) $('hpOn').checked = hairPhysicsOn;
     syncHairCfgUi();
+    setupHairBoneDriver();
     resetHairToHead();
+    startHairWorkers();
   }
 
   // Refresh head delta, anchor-bone deltas and collider endpoints from the
   // current pose (bones are flat scene children, so local TRS = world TRS).
-  function updateHairFrame() {
+  function updateHairFrame(light) {
     var hs = hairSystem;
     hs.qd.copy(hs.head.quaternion).multiply(_hq2.copy(hs.headRestQ).invert());
     var i, b;
@@ -1540,6 +2084,7 @@
       col.pa.copy(col.ao).applyQuaternion(col.a.dq).add(col.a.obj.position);
       if (col.b) col.pb.copy(col.bo).applyQuaternion(col.b.dq).add(col.b.obj.position);
     }
+    if (light) return;
     for (i = 0; i < hs.chains.length; i++) {
       var seg = hs.chains[i].seg;
       for (var s = 0; s < seg.length; s++) seg[s].tdir.copy(seg[s].dir).applyQuaternion(hs.qd);
@@ -1566,6 +2111,10 @@
       hairProjectChain(hs, ch);
     }
     writeHairBones();
+    if (hairWorkerState && hairWorkerState.active) {
+      hairWorkerState.pendingReset = true;
+      hairWorkerState.pendingDt = 0;
+    }
   }
 
   // One physics substep. Verlet point-mass chain per hair lock:
@@ -1766,7 +2315,41 @@
   function updateHairPhysics(dt) {
     var hs = hairSystem;
     if (!hs || isThumb) return;
-    if (!hairPhysicsOn) { resetHairToHead(); return; }
+    var st = hairWorkerState;
+    if (!hairPhysicsOn) {
+      // Physics off: hair rigidly follows the head/pose. Only reset when the
+      // pose (or hair settings) actually changed instead of every frame.
+      var offHash = hairPoseHash();
+      if (!hs.offApplied || hs.offHash !== offHash) {
+        hs.offApplied = true;
+        hs.offHash = offHash;
+        resetHairToHead();
+      }
+      return;
+    }
+    hs.offApplied = false;
+    if (st && st.active && !st.failed) {
+      if (!(dt > 0)) dt = 1 / 60;
+      if (dt > 0.05) dt = 0.05;
+      if (st.inFlight) {
+        st.pendingDt = Math.min(0.05, st.pendingDt + dt);
+        return;
+      }
+      if (st.pendingReset) {
+        st.pendingReset = false;
+        st.pendingDt = 0;
+        sendHairWorkerReset();
+        return;
+      }
+      var useDt = Math.min(0.05, dt + st.pendingDt);
+      st.pendingDt = 0;
+      sendHairWorkerStep(useDt);
+      return;
+    }
+    if (st && st.allowed && !st.failed && !st.ready) {
+      // Workers are still starting; keep the rest pose until they take over.
+      return;
+    }
     if (!(dt > 0)) dt = 1 / 60;
     if (dt > 0.05) dt = 0.05;
     // Split every display frame into equal sub-steps <= HAIR_STEP so each
@@ -1779,6 +2362,8 @@
     for (var i = 0; i < n; i++) stepHair(h);
     writeHairBones();
   }
+
+  window.__MB_HAIR_STEP = function (dt) { updateHairPhysics(dt); };
 
   (function bindHairCfgUi() {
     var mins = { gravity: 0, weight: 0.1, air: 0, collide: 0, swing: 0, headRadius: 0.2, bodyRadius: 0.2 };
@@ -4334,7 +4919,7 @@
     if (twistState && window.MBElbowTools) window.MBElbowTools.updateTwistHelpers(twistState);
     if (elbowState && window.MBElbowTools) window.MBElbowTools.update(elbowState);
     applyKeyboardView(dt);
-    updateHairPhysics(dt);
+    if (!hairFreeze) updateHairPhysics(dt);
     controls.update();
     syncOverlayVisibility();
     renderer.render(scene, camera);
