@@ -1,8 +1,8 @@
 /* Hair physics worker: flat typed-array port of the viewer's Verlet/Cosserat hair solver.
-   Each worker owns a contiguous slice of chains and returns joint positions,
-   local bone quaternions and skinning matrices (world * inverse bind) so the
-   main thread only copies matrices into skeleton.boneMatrices.
-   Numerics mirror the main-thread solver in viewer.js one-to-one. */
+   Each worker owns a contiguous slice of chains and returns joint positions and
+   local bone quaternions; the main thread writes them into the bones exactly like
+   the single-threaded path does. Numerics mirror the main-thread solver in
+   viewer.js one-to-one. */
 (function () {
   'use strict';
 
@@ -514,7 +514,7 @@
   var _qx = 0, _qy = 0, _qz = 0, _qw = 1;
   function quatFromUnit(ax, ay, az, bx, by, bz) {
     var r = ax * bx + ay * by + az * bz + 1;
-    if (r < 1e-12) {
+    if (r < Number.EPSILON) {
       r = 0;
       if (Math.abs(ax) > Math.abs(az)) { _qx = -ay; _qy = ax; _qz = 0; _qw = r; }
       else { _qx = 0; _qy = -az; _qz = ay; _qw = r; }
@@ -534,13 +534,13 @@
     if (!total) return;
     var buf = POOL.pop();
     if (!buf) {
-      buf = [new Float64Array(total * 3), new Float32Array(total * 4), new Float32Array(total * 16)];
+      buf = [new Float64Array(total * 3), new Float64Array(total * 4)];
     }
-    var pts = buf[0], quats = buf[1], mats = buf[2];
-    var pi = 0, qi = 0, mi = 0;
+    var pts = buf[0], quats = buf[1];
+    var pi = 0, qi = 0;
     for (var ci = 0; ci < S.chains.length; ci++) {
       var ch = S.chains[ci];
-      var n = ch.n, cur = ch.cur, rest = ch.rest, rdir = ch.restDir, ibm = ch.ibm, bsc = ch.bscale;
+      var n = ch.n, cur = ch.cur, rdir = ch.restDir;
       for (var j = 0; j < n; j++) {
         var o = 3 * j;
         var px = cur[o], py = cur[o + 1], pz = cur[o + 2];
@@ -552,35 +552,15 @@
         } else {
           cdx = px - cur[o - 3]; cdy = py - cur[o - 2]; cdz = pz - cur[o - 1];
         }
-        var cl = Math.sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
-        if (cl > 1e-12) { cdx /= cl; cdy /= cl; cdz /= cl; }
+        var cl2 = cdx * cdx + cdy * cdy + cdz * cdz;
+        if (cl2 > 1e-12) { var cinv = 1 / Math.sqrt(cl2); cdx *= cinv; cdy *= cinv; cdz *= cinv; }
         else { cdx = rdir[o]; cdy = rdir[o + 1]; cdz = rdir[o + 2]; }
         quatFromUnit(rdir[o], rdir[o + 1], rdir[o + 2], cdx, cdy, cdz);
-        var qx = _qx, qy = _qy, qz = _qz, qw = _qw;
-        quats[qi++] = qx; quats[qi++] = qy; quats[qi++] = qz; quats[qi++] = qw;
-        // world matrix (compose position + quat + scale)
-        var sx = bsc[o], sy = bsc[o + 1], sz = bsc[o + 2];
-        var x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
-        var xx = qx * x2, xy = qx * y2, xz = qx * z2;
-        var yy = qy * y2, yz = qy * z2, zz = qz * z2;
-        var wx = qw * x2, wy = qw * y2, wz = qw * z2;
-        var w0 = (1 - (yy + zz)) * sx, w1 = (xy + wz) * sx, w2 = (xz - wy) * sx;
-        var w4 = (xy - wz) * sy, w5 = (1 - (xx + zz)) * sy, w6 = (yz + wx) * sy;
-        var w8 = (xz + wy) * sz, w9 = (yz - wx) * sz, w10 = (1 - (xx + yy)) * sz;
-        // out = world * ibm (column-major 4x4)
-        var io = j * 16;
-        for (var c = 0; c < 4; c++) {
-          var cb = io + c * 4;
-          var b0 = ibm[cb], b1 = ibm[cb + 1], b2 = ibm[cb + 2], b3 = ibm[cb + 3];
-          mats[mi++] = w0 * b0 + w4 * b1 + w8 * b2 + px * b3;
-          mats[mi++] = w1 * b0 + w5 * b1 + w9 * b2 + py * b3;
-          mats[mi++] = w2 * b0 + w6 * b1 + w10 * b2 + pz * b3;
-          mats[mi++] = b3;
-        }
+        quats[qi++] = _qx; quats[qi++] = _qy; quats[qi++] = _qz; quats[qi++] = _qw;
       }
     }
-    self.postMessage({ type: 'snap', seq: msg.seq, start: S.sliceStart, end: S.sliceEnd, pts: pts, quats: quats, mats: mats },
-      [pts.buffer, quats.buffer, mats.buffer]);
+    self.postMessage({ type: 'snap', seq: msg.seq, start: S.sliceStart, end: S.sliceEnd, pts: pts, quats: quats },
+      [pts.buffer, quats.buffer]);
   }
 
   function prepareFrame(msg) {
@@ -641,8 +621,6 @@
       var segDir = new Float64Array(m * 3); segDir.set(d.segDir);
       var reff = new Float64Array(n * S.nCols); reff.set(d.reff);
       var restDir = new Float64Array(n * 3); restDir.set(d.restDir);
-      var ibm = new Float64Array(n * 16); ibm.set(d.ibm);
-      var bscale = new Float64Array(n * 3); bscale.set(d.scale);
       S.chains.push({
         n: n, m: m, micro: !!d.micro, system: d.system | 0,
         rest: rest, cur: rest.slice(), prev: rest.slice(),
@@ -653,7 +631,7 @@
         skNz: new Float64Array(Math.max(1, m)), skA: new Float64Array(Math.max(1, m)),
         skB: new Float64Array(Math.max(1, m)), skC: new Float64Array(Math.max(1, m)),
         skX: new Float64Array(Math.max(1, m)),
-        restDir: restDir, ibm: ibm, bscale: bscale
+        restDir: restDir
       });
       S.totalJoints += n;
     }
@@ -667,7 +645,7 @@
       if (msg.type === 'init') handleInit(msg);
       else if (msg.type === 'frame' || msg.type === 'reset') handleFrame(msg);
       else if (msg.type === 'recycle') {
-        if (S && msg.bufs && msg.bufs.length >= 3 && POOL.length < 2) POOL.push(msg.bufs);
+        if (S && msg.bufs && msg.bufs.length >= 2 && POOL.length < 2) POOL.push(msg.bufs);
       }
     } catch (e) {
       self.postMessage({ type: 'error', message: String(e && e.stack ? e.stack : e) });
