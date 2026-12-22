@@ -2057,21 +2057,6 @@
     var srcHipY = Math.abs(srcRestHip[1]) > 1e-6 ? Math.abs(srcRestHip[1]) : 1;
     var targetHipY = Math.abs(rest.hip.p.y) > 1e-6 ? Math.abs(rest.hip.p.y) : 1;
     var scalePos = targetHipY / srcHipY;
-    // Source bind-pose world rotations: motions are absolute world rotations of
-    // the source rig, so apply them relative to that rig's rest orientation and
-    // re-anchor on the target's own bind pose. Without this, two models whose
-    // snapshots were captured in different poses receive the source's absolute
-    // orientation directly and the blend zones between parent/child bones
-    // (shoulder, elbow) are torn apart by the bind-pose mismatch.
-    var srcRestInv = {};
-    for (var sr = 0; sr < recIdx.length; sr++) {
-      var srName = bones[recIdx[sr]];
-      var srEntry = srcBones[srName];
-      var srRest = srEntry && srEntry.rest;
-      if (srRest && srRest.length === 4) {
-        srcRestInv[srName] = new THREE.Quaternion(srRest[0], srRest[1], srRest[2], srRest[3]).normalize().invert();
-      }
-    }
 
     var trackP = {}, trackQ = {};
     for (var bt = 0; bt < nb; bt++) {
@@ -2099,7 +2084,6 @@
         var rotArr = srcBones[bn].rot;
         var q = curQ[bn];
         q.set(rotArr[o4], rotArr[o4 + 1], rotArr[o4 + 2], rotArr[o4 + 3]);
-        if (srcRestInv[bn]) q.multiply(srcRestInv[bn]).multiply(rest[bn].q);
         q.normalize();
         var p = curP[bn];
         if (bi === hipIdx) {
