@@ -74,6 +74,8 @@ public sealed class MotionStore
         public float[] RestHip = new float[3];
         public float[] HipPos = Array.Empty<float>();
         public float[][] Rots = Array.Empty<float[]>();
+        /// <summary>Source bind-pose world rotations per bone; null for motions without a known source rest pose.</summary>
+        public float[][]? RestRots;
         public int Frames => Times.Length;
     }
 
@@ -193,6 +195,7 @@ public sealed class MotionStore
         {
             var bn = data.BoneNames[i];
             var entry = new Dictionary<string, object>(StringComparer.Ordinal) { ["rot"] = data.Rots[i] };
+            if (data.RestRots != null && data.RestRots[i] != null) entry["rest"] = data.RestRots[i];
             if (bn == "hip") entry["pos"] = data.HipPos;
             bones[bn] = entry;
         }
@@ -267,9 +270,9 @@ public sealed class MotionStore
         if (summary == null || !string.Equals(summary.SourceType, "p2c", StringComparison.OrdinalIgnoreCase)) return;
         var glbPath = _library.GetGlbPath(modelId);
         if (!File.Exists(glbPath)) return;
-        var sig = !string.IsNullOrEmpty(summary.Glb?.Sha256)
+        var sig = "v2|" + (!string.IsNullOrEmpty(summary.Glb?.Sha256)
             ? "sha:" + summary.Glb!.Sha256
-            : "file:" + new FileInfo(glbPath).Length + ":" + File.GetLastWriteTimeUtc(glbPath).Ticks;
+            : "file:" + new FileInfo(glbPath).Length + ":" + File.GetLastWriteTimeUtc(glbPath).Ticks);
         lock (_gate)
         {
             if (_synced.TryGetValue(modelId, out var prev) && prev == sig) return;
@@ -296,15 +299,20 @@ public sealed class MotionStore
                 continue;
             }
             var rots = new float[CanonicalBones.Length][];
+            var rests = new float[CanonicalBones.Length][];
             var complete = true;
             for (var i = 0; i < CanonicalBones.Length; i++)
             {
-                if (!src.Rotations.TryGetValue(CanonicalBones[i], out var q) || q.Length != src.Times.Length * 4)
+                var bn = CanonicalBones[i];
+                if (!src.Rotations.TryGetValue(bn, out var q) || q.Length != src.Times.Length * 4)
                 {
                     complete = false;
                     break;
                 }
                 rots[i] = q;
+                rests[i] = src.RestRotations.TryGetValue(bn, out var rq) && rq.Length == 4
+                    ? rq
+                    : new float[] { 0f, 0f, 0f, 1f };
             }
             if (!complete || src.HipPos.Length != src.Times.Length * 3)
             {
@@ -321,6 +329,7 @@ public sealed class MotionStore
                 RestHip = src.RestHip,
                 HipPos = src.HipPos,
                 Rots = rots,
+                RestRots = rests,
             };
             var key = "glb|" + modelId + "|" + clip.Index;
             lock (_gate)
@@ -516,6 +525,8 @@ public sealed class MotionStore
     // "MBMOT001" | i32 boneCount | i32 frames | f32 times[frames] |
     // f32 restHip[3] | f32 hipPos[frames*3] |
     // boneCount × { i32 nameLen | utf8 name | f32 rot[frames*4] }
+    // "MBMOT002" inserts f32 restRot[boneCount*4] between hipPos and channels
+    // (source bind-pose world rotation per bone, used for delta retargeting).
 
     private static void WritePayload(string path, MotionData data)
     {
@@ -523,16 +534,25 @@ public sealed class MotionStore
         var dir = Path.GetDirectoryName(path)!;
         Directory.CreateDirectory(dir);
         var tmp = path + ".tmp";
+        var hasRest = data.RestRots != null && data.RestRots.Length == data.BoneNames.Length;
         using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024))
         using (var bw = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: false))
         {
-            bw.Write(new byte[] { (byte)'M', (byte)'B', (byte)'M', (byte)'O', (byte)'T', (byte)'0', (byte)'0', (byte)'1' });
+            bw.Write(Encoding.ASCII.GetBytes(hasRest ? "MBMOT002" : "MBMOT001"));
             bw.Write(data.BoneNames.Length);
             bw.Write(frames);
             for (var i = 0; i < frames; i++) bw.Write(data.Times[i]);
             for (var i = 0; i < 3; i++) bw.Write(data.RestHip[i]);
             var hipLen = frames * 3;
             for (var i = 0; i < hipLen; i++) bw.Write(data.HipPos[i]);
+            if (hasRest)
+            {
+                for (var b = 0; b < data.BoneNames.Length; b++)
+                {
+                    var rq = data.RestRots![b];
+                    for (var k = 0; k < 4; k++) bw.Write(rq[k]);
+                }
+            }
             for (var b = 0; b < data.BoneNames.Length; b++)
             {
                 var nb = Encoding.UTF8.GetBytes(data.BoneNames[b]);
@@ -553,8 +573,9 @@ public sealed class MotionStore
         var magic = br.ReadBytes(8);
         if (magic.Length != 8 || magic[0] != (byte)'M' || magic[1] != (byte)'B' || magic[2] != (byte)'M' ||
             magic[3] != (byte)'O' || magic[4] != (byte)'T' || magic[5] != (byte)'0' || magic[6] != (byte)'0' ||
-            magic[7] != (byte)'1')
+            (magic[7] != (byte)'1' && magic[7] != (byte)'2'))
             throw new InvalidDataException("动作数据文件格式无效");
+        var hasRest = magic[7] == (byte)'2';
         var nb = br.ReadInt32();
         var frames = br.ReadInt32();
         if (nb <= 0 || nb > 512 || frames < 2 || frames > MaxFrames)
@@ -567,6 +588,17 @@ public sealed class MotionStore
         for (var i = 0; i < 3; i++) rest[i] = br.ReadSingle();
         var hip = new float[frames * 3];
         for (var i = 0; i < hip.Length; i++) hip[i] = br.ReadSingle();
+        float[][]? restRots = null;
+        if (hasRest)
+        {
+            restRots = new float[nb][];
+            for (var b = 0; b < nb; b++)
+            {
+                var rq = new float[4];
+                for (var k = 0; k < 4; k++) rq[k] = br.ReadSingle();
+                restRots[b] = rq;
+            }
+        }
         var names = new string[nb];
         var rots = new float[nb][];
         for (var b = 0; b < nb; b++)
@@ -586,6 +618,7 @@ public sealed class MotionStore
             RestHip = rest,
             HipPos = hip,
             Rots = rots,
+            RestRots = restRots,
         };
     }
 

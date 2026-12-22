@@ -22,6 +22,9 @@ public sealed class GlbMotionData
     public float[] RestHip { get; set; } = new float[3];
     public float[] HipPos { get; set; } = Array.Empty<float>();
     public Dictionary<string, float[]> Rotations { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>Bind-pose world rotation of each recorded source bone (4 floats, x y z w).
+    /// Retargeting applies animation rotations relative to this so the target keeps its own bind pose.</summary>
+    public Dictionary<string, float[]> RestRotations { get; set; } = new(StringComparer.Ordinal);
 }
 
 /// <summary>
@@ -259,6 +262,7 @@ public sealed class GlbMotionStore
         {
             if (!d.Rotations.TryGetValue(bn, out var q)) continue;
             var entry = new Dictionary<string, object>(StringComparer.Ordinal) { ["rot"] = q };
+            if (d.RestRotations.TryGetValue(bn, out var rq)) entry["rest"] = rq;
             if (bn == "hip") entry["pos"] = d.HipPos;
             bones[bn] = entry;
         }
@@ -297,6 +301,7 @@ public sealed class GlbMotionStore
             throw new InvalidDataException("GLB 缺少节点");
         var nodeNames = new string?[nodesEl.GetArrayLength()];
         var hipRest = new float[] { 0f, 0f, 0f };
+        var nodeRest = new Dictionary<string, float[]>(StringComparer.Ordinal);
         {
             var ni = 0;
             foreach (var n in nodesEl.EnumerateArray())
@@ -312,6 +317,26 @@ public sealed class GlbMotionStore
                         {
                             if (te[k].ValueKind == JsonValueKind.Number) te[k].TryGetSingle(out hipRest[k]);
                         }
+                    }
+                    if (!string.IsNullOrEmpty(nodeNames[ni]) && IsRecordedBone(nodeNames[ni]!))
+                    {
+                        var rot = new float[] { 0f, 0f, 0f, 1f };
+                        if (n.TryGetProperty("rotation", out var re) && re.ValueKind == JsonValueKind.Array &&
+                            re.GetArrayLength() == 4)
+                        {
+                            for (var k = 0; k < 4; k++)
+                            {
+                                if (re[k].ValueKind == JsonValueKind.Number)
+                                {
+                                    re[k].TryGetSingle(out rot[k]);
+                                }
+                                else
+                                {
+                                    rot[k] = k == 3 ? 1f : 0f;
+                                }
+                            }
+                        }
+                        nodeRest[nodeNames[ni]!] = rot;
                     }
                 }
                 ni++;
@@ -391,6 +416,7 @@ public sealed class GlbMotionStore
             RestHip = hipRest,
             HipPos = hipPos,
             Rotations = rots,
+            RestRotations = nodeRest,
         };
     }
 
